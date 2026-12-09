@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vocal-practice.local/schemas/curves.schema.json",
+  "title": "Per-take frame curves (loaded via acoustic_metrics.curve_data_uri)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "time_base",
+    "audio_file",
+    "sample_rate",
+    "hop_length",
+    "times_sec",
+    "f0_hz",
+    "cents_error",
+    "voiced",
+    "rms_db",
+    "onsets_sec"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0.0" },
+    "sample_data": { "type": "boolean" },
+    "time_base": { "type": "string", "const": "section_relative" },
+    "audio_file": { "type": "string" },
+    "sample_rate": { "type": "integer" },
+    "hop_length": { "type": "integer" },
+    "pitch_tracker": { "type": "string" },
+    "times_sec": {
+      "type": "array",
+      "items": { "type": "number" }
+    },
+    "f0_hz": {
+      "type": "array",
+      "items": { "type": ["number", "null"] }
+    },
+    "cents_error": {
+      "type": "array",
+      "items": { "type": ["number", "null"] }
+    },
+    "voiced": {
+      "type": "array",
+      "items": { "type": "boolean" }
+    },
+    "rms_db": {
+      "type": "array",
+      "items": { "type": ["number", "null"] }
+    },
+    "onsets_sec": {
+      "type": "array",
+      "items": { "type": "number" }
+    },
+    "notes": { "type": "string" }
+  }
+}

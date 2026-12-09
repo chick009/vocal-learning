@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vocal-practice"
+version = "0.1.0"
+description = "Personal vocal-practice tracker: UI-Ready JSON contract, CLI, acoustic pipeline skeleton, and local practice UI."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "jsonschema>=4.21",
+  "numpy>=1.26",
+  "scipy>=1.11",
+]
+
+[project.optional-dependencies]
+audio = [
+  "soundfile>=0.12",
+]
+analysis = [
+  "librosa>=0.10",
+  "soundfile>=0.12",
+]
+crepe = ["crepe"]
+demucs = ["demucs"]
+praat = ["praat-parselmouth"]
+dev = [
+  "pytest>=8.0",
+]
+
+[project.scripts]
+vocalctl = "vocal_practice.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+vocal_practice = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
