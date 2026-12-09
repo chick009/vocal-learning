@@ -7,8 +7,16 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from vocal_practice.analysis.captions import parse_webvtt
 from vocal_practice.analysis.optional_backends import describe_optional_stack
 from vocal_practice.analysis.pipeline import empty_metrics, write_analysis
+from vocal_practice.analysis.sentences import (
+    Alignment,
+    default_zai_ye_li_profile,
+    load_sentence_profile,
+    run_sentence_analysis,
+    sentence_windows,
+)
 from vocal_practice.audio_checks import check_audio
 from vocal_practice.filenames import FilenameError, build_filename, validate_filename
 from vocal_practice.fixtures import write_fixture_wav
@@ -129,6 +137,118 @@ def cmd_empty_metrics(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_profile(args: argparse.Namespace):
+    if args.profile:
+        return load_sentence_profile(Path(args.profile))
+    return default_zai_ye_li_profile()
+
+
+def _alignment_from_args(args: argparse.Namespace, profile) -> Alignment:
+    take_id = getattr(args, "take", None)
+    offset = getattr(args, "offset", None)
+    pause_arg = getattr(args, "pause_his", None)
+    if take_id:
+        alignment = profile.alignment_for_take(take_id)
+        if offset is not None:
+            pause = alignment.pause_his_sec
+            if pause_arg:
+                parts = [float(x) for x in pause_arg.split(",")]
+                pause = (parts[0], parts[1])
+            alignment = Alignment(
+                his_vs_mv_sec=float(offset),
+                pause_his_sec=pause,
+                pause_note=alignment.pause_note,
+            )
+        return alignment
+    if offset is None:
+        raise ValueError(
+            "Alignment offset is required (--offset seconds). "
+            "Take 1202 measured +5.596s (recording later than MV); pass --take 1202 "
+            "with the song profile, or pass --offset explicitly. "
+            "Do not bury a take lag in code."
+        )
+    pause = None
+    if pause_arg:
+        parts = [float(x) for x in pause_arg.split(",")]
+        if len(parts) != 2:
+            raise ValueError("--pause-his must be start,end on the singer timeline")
+        pause = (parts[0], parts[1])
+    return Alignment(his_vs_mv_sec=float(offset), pause_his_sec=pause)
+
+
+def cmd_sentences_windows(args: argparse.Namespace) -> int:
+    try:
+        profile = _load_profile(args)
+        alignment = _alignment_from_args(args, profile)
+    except ValueError as exc:
+        print(f"invalid: {exc}", file=sys.stderr)
+        return 1
+    vtt = Path(args.vtt) if args.vtt else profile.captions
+    cues = parse_webvtt(vtt, skip_lyric_prefixes=profile.skip_lyric_prefixes)
+    rows = sentence_windows(cues, alignment, profile.section_scheme)
+    _print_json(
+        {
+            "n": len(rows),
+            "alignment": {
+                "his_vs_mv_sec": alignment.his_vs_mv_sec,
+                "pause_his_sec": list(alignment.pause_his_sec) if alignment.pause_his_sec else None,
+            },
+            "section_starts_mv": profile.section_scheme.starts_mv,
+            "section_note": profile.section_scheme.note,
+            "rows": rows,
+        }
+    )
+    return 0
+
+
+def cmd_sentences_analyze(args: argparse.Namespace) -> int:
+    try:
+        profile = _load_profile(args)
+        alignment = _alignment_from_args(args, profile)
+    except ValueError as exc:
+        print(f"invalid: {exc}", file=sys.stderr)
+        return 1
+    vtt = Path(args.vtt) if args.vtt else profile.captions
+    audio = Path(args.audio) if args.audio else None
+    if audio is None and not args.allow_missing_audio:
+        print(
+            "no audio: pass --audio PATH or --allow-missing-audio to emit time windows only. "
+            "Do not commit personal recordings to the repo.",
+            file=sys.stderr,
+        )
+        return 1
+    take_label = None
+    if args.take:
+        take_label = (profile.takes.get(args.take) or {}).get("label", args.take)
+    try:
+        report = run_sentence_analysis(
+            vtt_path=vtt,
+            alignment=alignment,
+            profile=profile,
+            audio_path=audio,
+            compute_pitch_stats=args.include_pitch_stats,
+            take_label=take_label,
+        )
+    except Exception as exc:
+        print(f"sentences analyze failed: {exc}", file=sys.stderr)
+        return 1
+    if args.out_json:
+        payload = {k: v for k, v in report.items() if k != "markdown"}
+        Path(args.out_json).write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    if args.out_md:
+        Path(args.out_md).write_text(report["markdown"], encoding="utf-8")
+    if args.format == "md":
+        sys.stdout.write(report["markdown"])
+        if not report["markdown"].endswith("\n"):
+            sys.stdout.write("\n")
+    else:
+        _print_json({k: v for k, v in report.items() if k != "markdown"})
+    return 0
+
+
 class _UiHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, directory=str(REPO_ROOT), **kwargs)
@@ -205,6 +325,54 @@ def build_parser() -> argparse.ArgumentParser:
 
     empty = sub.add_parser("empty-metrics", help="Print the null acoustic_metrics template")
     empty.set_defaults(func=cmd_empty_metrics)
+
+    sentences = sub.add_parser(
+        "sentences",
+        help="Sentence-level analysis from timed lyrics + constant MV/recording offset",
+    )
+    sentences_sub = sentences.add_subparsers(dest="sentences_command", required=True)
+    sent_windows = sentences_sub.add_parser(
+        "windows",
+        help="Parse WebVTT and emit MV / singer / section-relative windows (no audio)",
+    )
+    sent_windows.add_argument("--vtt", help="WebVTT path (default: profile captions)")
+    sent_windows.add_argument("--profile", help="Sentence profile JSON")
+    sent_windows.add_argument(
+        "--offset",
+        type=float,
+        help="Singer minus MV seconds (positive = recording later). Required unless --take.",
+    )
+    sent_windows.add_argument("--take", help="Take id in the profile (e.g. 1202)")
+    sent_windows.add_argument(
+        "--pause-his",
+        help="Singer-timeline pause window start,end (does not add a second offset)",
+    )
+    sent_windows.set_defaults(func=cmd_sentences_windows)
+
+    sent_analyze = sentences_sub.add_parser(
+        "analyze",
+        help="Per-sentence onset, ending fade, mid-phrase breaks; no pitch verdict",
+    )
+    sent_analyze.add_argument("--vtt", help="WebVTT path (default: profile captions)")
+    sent_analyze.add_argument("--profile", help="Sentence profile JSON")
+    sent_analyze.add_argument("--offset", type=float)
+    sent_analyze.add_argument("--take", help="Take id in the profile (e.g. 1202)")
+    sent_analyze.add_argument("--pause-his", help="Singer-timeline pause window start,end")
+    sent_analyze.add_argument("--audio", help="Local WAV of the take (not stored in git)")
+    sent_analyze.add_argument(
+        "--allow-missing-audio",
+        action="store_true",
+        help="Emit time windows and 未能判斷 acoustics when no recording is attached",
+    )
+    sent_analyze.add_argument(
+        "--include-pitch-stats",
+        action="store_true",
+        help="Store raw per-line cents stats in JSON only; never a 偏低/偏高 verdict",
+    )
+    sent_analyze.add_argument("--out-json")
+    sent_analyze.add_argument("--out-md")
+    sent_analyze.add_argument("--format", choices=("json", "md"), default="json")
+    sent_analyze.set_defaults(func=cmd_sentences_analyze)
 
     ui = sub.add_parser("ui", help="Serve the Phase 3 skeleton UI")
     ui.add_argument("--port", type=int, default=8765)

@@ -1,0 +1,38 @@
+{
+  "song_id": "zai-ye-li-tiao-wu",
+  "title": "單依純《在夜里跳舞》",
+  "captions": "data/lyrics/zai-ye-li-tiao-wu.zh-Hant.vtt",
+  "lyric_timing_source": "YouTube official captions zh-Hant on lyric MV https://youtu.be/0twhklt6tkQ (yt-dlp --write-subs)",
+  "skip_lyric_prefixes": ["在夜裏跳舞 -"],
+  "section_scheme": {
+    "id": "lyric_structure_inferred",
+    "inferred": true,
+    "note": "段落標籤按歌詞結構／副歌重複推斷（inferred）。呢套（主歌1／副歌1／主歌2／副歌2／副歌3）唔會覆蓋 data/songs/zai-ye-li-tiao-wu.json 嘅粗分段（主歌一 9.0–30.23、主歌二 30.23–52.33、副歌 52.33–113.35、主歌三 113.35–134.97）。兩套並存：JSON contract 用粗分段；逐句分析用歌詞結構推斷。",
+    "starts_mv": {
+      "主歌1": 9.0,
+      "副歌1": 52.33,
+      "主歌2": 113.35,
+      "副歌2": 134.97,
+      "副歌3": 177.12
+    }
+  },
+  "lesson_notes": [
+    "第一個字儘量輕唱 （用彈唇去試下可唔可以sustain）",
+    "mindful of 個線條感，要不斷撩d音，維持氣息",
+    "每個字既尾音要慢慢放，not sharp cut， and 連音（eg跳舞）要連住氣息"
+  ],
+  "dance_pin_substring": "跳舞",
+  "pitch_policy": {
+    "include_in_markdown": false,
+    "allow_verdict": false,
+    "reason": "逐句音高線中位多數偏負（約 −88¢），但同之前全曲折叠後中位接近 0 唔一致。Karaoke 檔名標 +6；對 MV／Live 人聲中位差距約 −7 個半音。key 未定。逐句報告因此省略音高結論；若有計算，亦唔好標成跑調／偏低／偏高。"
+  },
+  "takes": {
+    "1202": {
+      "label": "在夜裡跳舞 1202",
+      "his_vs_mv_sec": 5.596,
+      "pause_his_sec": [100.0, 118.8],
+      "pause_note": "你軸約 100.0–118.8s 停唱／講話唔會加第二個偏移；伴奏繼續，全首用同一個常數 lag。正數＝錄音遲過 MV。"
+    }
+  }
+}
