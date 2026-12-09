@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>聲樂練習工作區（Phase 3 骨架）</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div>
+        <p class="eyebrow">個人聲樂練習與進度追蹤 · Phase 3 骨架</p>
+        <h1>單曲工作區</h1>
+      </div>
+      <label class="song-picker">
+        歌曲
+        <select id="song-select"></select>
+      </label>
+    </header>
+
+    <p id="sample-banner" class="banner hidden" role="status">
+      樣本資料 — 唔好當成完整產品或真實聲學成績。
+    </p>
+
+    <section class="brief card" id="brief">
+      <h2>練前提示卡</h2>
+      <p class="meta" id="song-meta"></p>
+      <p class="recap" id="last-recap"></p>
+      <ul id="focus-list"></ul>
+    </section>
+
+    <section class="card">
+      <h2>段落地圖</h2>
+      <p class="hint">紅／黃／綠 = 未過關／練習中／穩定。時間以各來源絕對秒數標示；個人 take 另用段落相對 0.0s。</p>
+      <div id="section-map" class="section-map"></div>
+    </section>
+
+    <section class="layout">
+      <article class="card">
+        <h2>Takes 與時間軸標記</h2>
+        <div id="takes"></div>
+      </article>
+      <article class="card">
+        <h2>音高／響度曲線</h2>
+        <p id="chart-caption" class="hint"></p>
+        <canvas id="chart" width="900" height="360"></canvas>
+        <p id="metrics-card" class="metrics"></p>
+      </article>
+    </section>
+
+    <footer>
+      Phase 1 數據底座已落地；此頁只消費 JSON，未做三軌同步播放器、跨歌曲弱點儀表板或 A/B 對比。
+    </footer>
+    <script src="./app.js"></script>
+  </body>
+</html>

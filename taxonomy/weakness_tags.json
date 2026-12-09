@@ -1,0 +1,91 @@
+{
+  "version": "1.0.0",
+  "time_base": "section_relative",
+  "description": "Controlled weakness-tag taxonomy for Grok Bot records and UI charts. Bots and UIs MUST only emit ids listed here.",
+  "tags": [
+    {
+      "id": "breath_support",
+      "zh": "氣息支撐",
+      "group": "breath",
+      "source": "proposal_section_7",
+      "use_when": "氣息托不住、長音尾段掉、連音斷氣、要用彈唇／下滑氣檢查 sustain。"
+    },
+    {
+      "id": "breath_short",
+      "zh": "氣短／氣不夠用",
+      "group": "breath",
+      "source": "proposal_section_5_example",
+      "use_when": "明確覺得氣量不夠走到句尾，或標記裡寫 breath_short。"
+    },
+    {
+      "id": "throat_tension",
+      "zh": "喉部擠卡／喉位上提",
+      "group": "phonation",
+      "source": "proposal_section_7",
+      "use_when": "喉嚨緊、扯喉、硬頂高音、費力感集中在喉。"
+    },
+    {
+      "id": "passaggio_break",
+      "zh": "換聲點斷層",
+      "group": "register",
+      "source": "proposal_section_7",
+      "use_when": "真假聲接縫翻、破音、換聲點失控。"
+    },
+    {
+      "id": "pitch_flat",
+      "zh": "音準偏低",
+      "group": "pitch",
+      "source": "proposal_section_7",
+      "use_when": "主觀或標記為偏低；客觀 cents 為負時由分析層另寫，不代替此 tag。"
+    },
+    {
+      "id": "pitch_sharp",
+      "zh": "音準偏高",
+      "group": "pitch",
+      "source": "proposal_section_7",
+      "use_when": "主觀或標記為偏高。"
+    },
+    {
+      "id": "timing_drag",
+      "zh": "拖拍",
+      "group": "timing",
+      "source": "proposal_section_7",
+      "use_when": "入口或句尾慢於伴奏／拍點。"
+    },
+    {
+      "id": "timing_rush",
+      "zh": "搶拍",
+      "group": "timing",
+      "source": "proposal_section_4_onset_module",
+      "use_when": "入口或句尾快於伴奏／拍點（與 timing_drag 成對）。"
+    },
+    {
+      "id": "dynamics_flat",
+      "zh": "動態太平",
+      "group": "dynamics",
+      "source": "proposal_section_7",
+      "use_when": "由頭唱到尾一樣大聲、缺少線條／強弱對比。"
+    },
+    {
+      "id": "diction",
+      "zh": "咬字／尾音處理",
+      "group": "diction",
+      "source": "proposal_section_7",
+      "use_when": "字頭字尾、連音、尾音 sharp cut、子音不清。"
+    },
+    {
+      "id": "airy_closure",
+      "zh": "聲門閉合不足／漏氣",
+      "group": "phonation",
+      "source": "proposal_section_4_hnr_module",
+      "use_when": "氣聲過多、HNR 偏低、聲帶閉合不夠（分析層可交叉驗證）。"
+    },
+    {
+      "id": "spectral_harshness",
+      "zh": "高頻刺耳／擠卡質感",
+      "group": "phonation",
+      "source": "proposal_section_4_tension_proxy",
+      "use_when": "聽感尖、亮得刺耳，或分析層標 spectral harshness／tilt 異常。"
+    }
+  ]
+}

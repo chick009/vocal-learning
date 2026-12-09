@@ -1,0 +1,197 @@
+{
+  "schema_version": "1.0.0",
+  "sample_data": true,
+  "taxonomy_version": "1.0.0",
+  "song": {
+    "id": "zai-ye-li-tiao-wu",
+    "title": "在夜里跳舞",
+    "artist": "單依純",
+    "target_key": "Gb",
+    "bpm": 89,
+    "time_signature": "4/4",
+    "overall_mastery": null,
+    "raw_notes": "1. 第一個字儘量輕唱（用彈唇去試下可唔可以sustain）\n2. mindful of 個線條感，要不斷撩d音，維持氣息\n3. 每個字既尾音要慢慢放，not sharp cut， and 連音（eg跳舞）要連住氣息",
+    "pre_practice_brief": {
+      "focus": [
+        "第一個字儘量輕唱（用彈唇去試下可唔可以sustain）",
+        "mindful of 個線條感，要不斷撩d音，維持氣息",
+        "每個字既尾音要慢慢放，not sharp cut， and 連音（eg跳舞）要連住氣息"
+      ],
+      "last_recap": "2026-11-28 課堂筆記已入庫。未附個人錄音，因此沒有聲學數字可引用——下次帶乾人聲 take 再跑分析管線。"
+    }
+  },
+  "materials": {
+    "mv": {
+      "present": false,
+      "uri": null,
+      "notes": "樣本：未入庫。段落 MV 時間只係公開歌詞時間軸嘅近似值，唔係本系統對齊結果。"
+    },
+    "live": {
+      "present": false,
+      "uri": null,
+      "notes": "樣本：尚未對照 Live 版本。"
+    },
+    "backing": {
+      "present": false,
+      "uri": null,
+      "notes": "樣本：未入庫 MP3 伴奏。"
+    },
+    "takes": {
+      "present": false,
+      "uri": null,
+      "notes": "未附上真實錄音。audio_file 只係檔名佔位，符合命名規範。"
+    },
+    "reflections": {
+      "present": true,
+      "uri": null,
+      "notes": "2026-11-28 歌唱課堂筆記（原文保留）。"
+    }
+  },
+  "sections": [
+    {
+      "id": "sec_verse1",
+      "name": "主歌一",
+      "status": "yellow",
+      "sync_timestamps_sec": {
+        "mv": [9.0, 30.23],
+        "live": [null, null],
+        "backing": [null, null]
+      },
+      "mv_vs_live_notes": "尚未對照 Live 版本（樣本資料）。",
+      "consistency_rate": null,
+      "latest_rpe": null,
+      "takes": [
+        {
+          "id": "t01",
+          "date": "2026-11-28",
+          "audio_file": "zai-ye-li-tiao-wu_verse1_20261128_t01.m4a",
+          "original_audio_file": null,
+          "audio_present": false,
+          "warmed_up": null,
+          "vocal_fatigue": null,
+          "effort_rpe": null,
+          "passed": null,
+          "has_backing_bleed": false,
+          "raw_text": "1. 第一個字儘量輕唱（用彈唇去試下可唔可以sustain）",
+          "markers": [
+            {
+              "sec": 0.0,
+              "lyric": "第一個字",
+              "tags": ["breath_support", "dynamics_flat"],
+              "note": "第一個字儘量輕唱（用彈唇去試下可唔可以sustain）",
+              "fix": "用彈唇試下可唔可以 sustain；入口輕、氣先到。"
+            }
+          ],
+          "acoustic_metrics": {
+            "alignment_offset_ms": null,
+            "pitch_in_tune_pct": null,
+            "mean_abs_cents_error": null,
+            "sustain_pitch_drift_cents": null,
+            "vibrato_rate_hz": null,
+            "dynamic_range_db": null,
+            "ref_dynamic_gap_db": null,
+            "avg_timing_offset_ms": null,
+            "hnr_db": null,
+            "tension_flag_windows": null,
+            "curve_data_uri": null,
+            "pitch_tracker": null,
+            "stem_separation": null,
+            "unavailable_reasons": {
+              "all": "no_audio_attached"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "sec_verse2",
+      "name": "主歌二",
+      "status": "red",
+      "sync_timestamps_sec": {
+        "mv": [30.23, 52.33],
+        "live": [null, null],
+        "backing": [null, null]
+      },
+      "mv_vs_live_notes": "尚未對照 Live 版本（樣本資料）。",
+      "consistency_rate": null,
+      "latest_rpe": null,
+      "takes": []
+    },
+    {
+      "id": "sec_chorus",
+      "name": "副歌",
+      "status": "yellow",
+      "sync_timestamps_sec": {
+        "mv": [52.33, 113.35],
+        "live": [null, null],
+        "backing": [null, null]
+      },
+      "mv_vs_live_notes": "尚未對照 Live 版本（樣本資料）。",
+      "consistency_rate": null,
+      "latest_rpe": null,
+      "takes": [
+        {
+          "id": "t01",
+          "date": "2026-11-28",
+          "audio_file": "zai-ye-li-tiao-wu_chorus_20261128_t01.m4a",
+          "original_audio_file": null,
+          "audio_present": false,
+          "warmed_up": null,
+          "vocal_fatigue": null,
+          "effort_rpe": null,
+          "passed": null,
+          "has_backing_bleed": false,
+          "raw_text": "2. mindful of 個線條感，要不斷撩d音，維持氣息\n3. 每個字既尾音要慢慢放，not sharp cut， and 連音（eg跳舞）要連住氣息",
+          "markers": [
+            {
+              "sec": 0.0,
+              "lyric": "線條",
+              "tags": ["breath_support", "dynamics_flat"],
+              "note": "mindful of 個線條感，要不斷撩d音，維持氣息",
+              "fix": "不斷撩音、維持氣息，唔好一條平線唱晒。"
+            },
+            {
+              "sec": 0.0,
+              "lyric": "跳舞",
+              "tags": ["diction", "breath_support"],
+              "note": "每個字既尾音要慢慢放，not sharp cut， and 連音（eg跳舞）要連住氣息",
+              "fix": "尾音慢慢放；連音（跳舞）連住氣息。"
+            }
+          ],
+          "acoustic_metrics": {
+            "alignment_offset_ms": null,
+            "pitch_in_tune_pct": null,
+            "mean_abs_cents_error": null,
+            "sustain_pitch_drift_cents": null,
+            "vibrato_rate_hz": null,
+            "dynamic_range_db": null,
+            "ref_dynamic_gap_db": null,
+            "avg_timing_offset_ms": null,
+            "hnr_db": null,
+            "tension_flag_windows": null,
+            "curve_data_uri": null,
+            "pitch_tracker": null,
+            "stem_separation": null,
+            "unavailable_reasons": {
+              "all": "no_audio_attached"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "sec_verse3",
+      "name": "主歌三",
+      "status": "red",
+      "sync_timestamps_sec": {
+        "mv": [113.35, 134.97],
+        "live": [null, null],
+        "backing": [null, null]
+      },
+      "mv_vs_live_notes": "尚未對照 Live 版本（樣本資料）。",
+      "consistency_rate": null,
+      "latest_rpe": null,
+      "takes": []
+    }
+  ]
+}
