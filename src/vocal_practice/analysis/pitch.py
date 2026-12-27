@@ -38,6 +38,25 @@ def cents_from_nearest_et(frequency: np.ndarray) -> np.ndarray:
     return (midi - nearest) * 100.0
 
 
+def cents_from_reference(
+    frequency: np.ndarray,
+    ref_frequency: np.ndarray,
+    transpose_semitones: float = 0.0,
+) -> np.ndarray:
+    """Signed cents error of ``frequency`` vs ``ref_frequency`` shifted by ``transpose_semitones``.
+
+    Positive ``transpose_semitones`` means the singer is singing higher than the reference.
+    """
+    f_his = np.asarray(frequency, dtype=np.float64)
+    f_ref = np.asarray(ref_frequency, dtype=np.float64)
+    out = np.full(f_his.shape, np.nan, dtype=np.float64)
+    valid = np.isfinite(f_his) & np.isfinite(f_ref) & (f_his > 0) & (f_ref > 0)
+    if np.any(valid):
+        target_hz = f_ref[valid] * (2.0 ** (transpose_semitones / 12.0))
+        out[valid] = 1200.0 * np.log2(f_his[valid] / target_hz)
+    return out
+
+
 def _frame_signal(samples: np.ndarray, frame_length: int, hop_length: int) -> np.ndarray:
     if len(samples) < frame_length:
         pad = np.zeros(frame_length - len(samples), dtype=samples.dtype)
@@ -90,11 +109,12 @@ def _pick_tau(cmnd: np.ndarray, tau_min: int, tau_max: int, threshold: float) ->
         return None
     below = np.where(region < threshold)[0]
     if below.size:
-        # First dip under the threshold, then refine to the local minimum.
-        start = int(below[0])
-        local = region[start:]
-        tau = start + int(np.argmin(local)) + tau_min
-        return tau
+        # Classic YIN: take the *first* dip below threshold and walk to its local minimum
+        # (avoiding global argmin over the rest of the buffer which jumps to subharmonics).
+        idx = int(below[0])
+        while idx + 1 < region.size and region[idx + 1] <= region[idx]:
+            idx += 1
+        return idx + tau_min
     tau = int(np.argmin(region)) + tau_min
     if cmnd[tau] > 0.4:
         return None

@@ -16,3 +16,8 @@ htmlcov/
 .idea/
 .vscode/
 *.wav.bak
+sample/
+data/local/
+data/analytics/stems/
+data/analytics/*_local_*
+

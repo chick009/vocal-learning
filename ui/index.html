@@ -3,53 +3,200 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>聲樂練習工作區（Phase 3 骨架）</title>
+    <title>個人聲樂練唱工作站 · Vocal Practice Studio</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <header class="top">
       <div>
-        <p class="eyebrow">個人聲樂練習與進度追蹤 · Phase 3 骨架</p>
-        <h1>單曲工作區</h1>
+        <p class="eyebrow">VOCAL PRACTICE STUDIO · 雙層聲學 × 教練閉環</p>
+        <h1>個人聲樂練唱工作站</h1>
       </div>
-      <label class="song-picker">
-        歌曲
-        <select id="song-select"></select>
-      </label>
+      <div class="top-controls">
+        <label class="song-picker">
+          <span>歌曲</span>
+          <select id="song-select"></select>
+        </label>
+        <nav class="tabs" role="tablist">
+          <button type="button" class="tab active" data-tab="workspace">練唱工作區</button>
+          <button type="button" class="tab" data-tab="sentences">逐句對照 &amp; Loop</button>
+          <button type="button" class="tab" data-tab="dashboard">跨歌弱點儀表板</button>
+        </nav>
+      </div>
     </header>
 
     <p id="sample-banner" class="banner hidden" role="status">
-      樣本資料 — 唔好當成完整產品或真實聲學成績。
+      樣本資料 — 唔好當成真實聲學成績。你可用 <code>vocalctl ingest</code> 入庫個人錄音。
     </p>
 
-    <section class="brief card" id="brief">
-      <h2>練前提示卡</h2>
-      <p class="meta" id="song-meta"></p>
-      <p class="recap" id="last-recap"></p>
-      <ul id="focus-list"></ul>
-    </section>
+    <!-- TAB 1: WORKSPACE -->
+    <main id="tab-workspace" class="tab-panel">
+      <div class="grid-top">
+        <section class="brief card" id="brief">
+          <div class="card-head">
+            <h2>練前提示卡</h2>
+            <span id="song-source-badge" class="pill"></span>
+          </div>
+          <p class="meta" id="song-meta"></p>
+          <p class="recap" id="last-recap"></p>
+          <ul id="focus-list"></ul>
+        </section>
 
-    <section class="card">
-      <h2>段落地圖</h2>
-      <p class="hint">紅／黃／綠 = 未過關／練習中／穩定。時間以各來源絕對秒數標示；個人 take 另用段落相對 0.0s。</p>
-      <div id="section-map" class="section-map"></div>
-    </section>
+        <section class="card" id="coach-card">
+          <h2>主觀 × 客觀教練洞察</h2>
+          <div id="coach-insights"></div>
+          <div id="drill-sentences"></div>
+        </section>
+      </div>
 
-    <section class="layout">
-      <article class="card">
-        <h2>Takes 與時間軸標記</h2>
-        <div id="takes"></div>
-      </article>
-      <article class="card">
-        <h2>音高／響度曲線</h2>
+      <section class="card">
+        <div class="card-head">
+          <h2>段落地圖</h2>
+          <div id="milestone-ab" class="ab-toggle hidden">
+            <button type="button" id="btn-baseline" class="btn-sm">Baseline</button>
+            <button type="button" id="btn-best" class="btn-sm">Current Best</button>
+          </div>
+        </div>
+        <p class="hint">紅／黃／綠 = 未過關／練習中／穩定。點選段落切換 Takes 與聲學疊圖。</p>
+        <div id="section-map" class="section-map"></div>
+      </section>
+
+      <!-- INTERACTIVE MULTI-TRACK STUDIO PLAYER -->
+      <section class="card player-card">
+        <div class="card-head">
+          <h2>同步多軌練唱播放器 &amp; 聲學疊圖</h2>
+          <div class="player-badges" id="ref-summary-badges"></div>
+        </div>
+        <div class="player-controls">
+          <div class="btn-group" id="track-switcher">
+            <button type="button" class="btn-track active" data-track="take">個人錄音</button>
+            <button type="button" class="btn-track" data-track="mv">原唱 MV</button>
+            <button type="button" class="btn-track" data-track="live">原唱 Live</button>
+            <button type="button" class="btn-track" data-track="backing">伴奏</button>
+          </div>
+          <div class="btn-group">
+            <button type="button" id="btn-play" class="btn-primary">▶ 播放</button>
+            <span id="play-time" class="mono">0.0s / 0.0s</span>
+          </div>
+          <div class="btn-group">
+            <span class="hint">速度</span>
+            <button type="button" class="btn-rate" data-rate="0.75">0.75x</button>
+            <button type="button" class="btn-rate" data-rate="0.85">0.85x</button>
+            <button type="button" class="btn-rate active" data-rate="1">1.0x</button>
+          </div>
+          <div class="btn-group">
+            <button type="button" id="btn-set-a" class="btn-sm">設 A</button>
+            <button type="button" id="btn-set-b" class="btn-sm">設 B</button>
+            <button type="button" id="btn-loop-toggle" class="btn-sm">A-B Loop: 關</button>
+            <button type="button" id="btn-loop-clear" class="btn-sm">清除</button>
+            <span id="loop-status" class="hint mono"></span>
+          </div>
+        </div>
+        <audio id="studio-audio" preload="metadata"></audio>
         <p id="chart-caption" class="hint"></p>
-        <canvas id="chart" width="900" height="360"></canvas>
-        <p id="metrics-card" class="metrics"></p>
-      </article>
-    </section>
+        <canvas id="chart" width="1060" height="380" title="點擊波形／曲線直接跳轉播放"></canvas>
+        <div class="metrics-grid" id="metrics-grid"></div>
+      </section>
+
+      <section class="layout">
+        <article class="card">
+          <div class="card-head">
+            <h2>Takes 歷史與標記</h2>
+            <select id="take-select" class="compact-select"></select>
+          </div>
+          <div id="takes"></div>
+        </article>
+
+        <article class="card">
+          <h2>快速紀錄（寫入本地 JSON）</h2>
+          <p class="hint">可即時釘選目前播放秒數嘅問題標記，或更新 RPE / 過關狀態（儲存於 <code>data/local/songs/</code>，唔污染範例檔）。</p>
+          <form id="quick-log-form" class="log-form">
+            <div class="form-row">
+              <label>RPE (1-10)<input type="number" id="input-rpe" min="1" max="10" placeholder="例如 6" /></label>
+              <label>疲勞度 (0-10)<input type="number" id="input-fatigue" min="0" max="10" placeholder="例如 2" /></label>
+              <label>
+                過關
+                <select id="input-passed">
+                  <option value="">唔改</option>
+                  <option value="true">過關 ✓</option>
+                  <option value="false">未過關</option>
+                </select>
+              </label>
+              <label>
+                里程碑
+                <select id="input-milestone">
+                  <option value="">唔設</option>
+                  <option value="baseline">Baseline</option>
+                  <option value="breakthrough">Breakthrough</option>
+                  <option value="current_best">Current Best</option>
+                </select>
+              </label>
+            </div>
+            <div class="form-row">
+              <label>
+                標記秒數（段內）
+                <div class="inline-field">
+                  <input type="number" id="input-sec" step="0.1" min="0" value="0.0" />
+                  <button type="button" id="btn-use-playhead" class="btn-sm">抓目前秒數</button>
+                </div>
+              </label>
+              <label>歌詞片段<input type="text" id="input-lyric" placeholder="例如：我在夜裏跳舞" /></label>
+            </div>
+            <label>弱點標籤（受控詞庫，可多選）
+              <div id="tag-picker" class="tag-picker"></div>
+            </label>
+            <label>體感筆記<textarea id="input-note" rows="2" placeholder="例如：尾音仲係急收，喉位略高"></textarea></label>
+            <label>修正指令<input type="text" id="input-fix" placeholder="例如：最後兩字前先微收音量留氣" /></label>
+            <div class="form-actions">
+              <button type="submit" class="btn-primary">儲存紀錄</button>
+              <span id="log-feedback" class="hint"></span>
+            </div>
+          </form>
+        </article>
+      </section>
+    </main>
+
+    <!-- TAB 2: SENTENCE ANALYSIS -->
+    <main id="tab-sentences" class="tab-panel hidden">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>逐句對照與單句 A-B Loop</h2>
+            <p id="sentence-meta" class="hint"></p>
+          </div>
+          <div class="btn-group">
+            <button type="button" class="btn-sm filter-sent active" data-filter="all">全部句子</button>
+            <button type="button" class="btn-sm filter-sent" data-filter="sharp">只看尾音急收</button>
+            <button type="button" class="btn-sm filter-sent" data-filter="pinned">只看對應心得</button>
+            <button type="button" class="btn-sm filter-sent" data-filter="breaks">只看句中斷氣</button>
+          </div>
+        </div>
+        <div id="sentence-table-wrap"></div>
+      </section>
+    </main>
+
+    <!-- TAB 3: CROSS-SONG DASHBOARD -->
+    <main id="tab-dashboard" class="tab-panel hidden">
+      <div class="layout">
+        <section class="card">
+          <h2>跨歌曲弱點畫像（Vocal Bottleneck Profile）</h2>
+          <p class="hint">統計所有歌曲標記中最常重複出現嘅技術卡點。</p>
+          <div id="dash-bottlenecks"></div>
+        </section>
+        <section class="card">
+          <h2>高危音域 Trigger Zones（±30¢ 偏差分佈）</h2>
+          <p class="hint">由已分析嘅音高曲線統計最容易跑音嘅音高區間。</p>
+          <div id="dash-triggers"></div>
+        </section>
+      </div>
+      <section class="card">
+        <h2>RPE × 音準進度趨勢</h2>
+        <div id="dash-trends"></div>
+      </section>
+    </main>
 
     <footer>
-      Phase 1 數據底座已落地；此頁只消費 JSON，未做三軌同步播放器、跨歌曲弱點儀表板或 A/B 對比。
+      Vocal Practice Studio · 數據遵循 <code>schemas/song.schema.json</code>，所有個人錄音與本地分析存於 gitignored <code>data/local/</code>。
     </footer>
     <script src="./app.js"></script>
   </body>

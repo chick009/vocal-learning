@@ -7,9 +7,16 @@ from typing import Any
 
 import numpy as np
 
+from vocal_practice.analysis.alignment import (
+    detect_long_pauses,
+    estimate_offset_sec,
+    estimate_section_offsets_sec,
+)
 from vocal_practice.analysis.captions import CaptionCue, parse_webvtt
+from vocal_practice.analysis.coach import rank_drill_sentences
 from vocal_practice.analysis.loudness import frame_rms_db
-from vocal_practice.analysis.pitch import PitchTrack, track_pitch
+from vocal_practice.analysis.pitch import PitchTrack, track_pitch, yin_f0_hz
+from vocal_practice.analysis.reference import ReferenceComparison, compare_against_reference
 from vocal_practice.analysis.sentence_metrics import (
     LONG_CUE_SEC,
     LOW_VOICED_RATIO,
@@ -22,8 +29,10 @@ from vocal_practice.analysis.sentence_metrics import (
     voiced_ratio,
     window_cents_stats,
 )
-from vocal_practice.audio_checks import load_wav
-from vocal_practice.paths import DATA_DIR, REPO_ROOT
+from vocal_practice.analysis.separation import separate_vocals
+from vocal_practice.analysis.voice_quality import compute_legato_detail
+from vocal_practice.audio_io import load_audio
+from vocal_practice.paths import DATA_DIR, LOCAL_CACHE_DIR, REPO_ROOT, STEMS_DIR
 
 PITCH_VERDICT_OMITTED = (
     "逐句音高中位多數偏負，但同全曲折叠後中位接近 0 唔一致；"
@@ -173,9 +182,25 @@ class SentenceRow:
     judge: str
     timing_confidence: str
     lesson_pins: list[str] = field(default_factory=list)
+    legato_score: float | None = None
+    legato_detail: dict[str, Any] | None = None
+    reference_comparison: dict[str, Any] | None = None
+    live_comparison: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class TrackEnvelope:
+    label: str
+    path: str
+    stem_method: str
+    times_sec: np.ndarray
+    rms_db: np.ndarray
+    voiced: np.ndarray
+    section_offsets_vs_mv: dict[str, float]
+    global_offset_vs_mv: float
 
 
 def _round(value: float, digits: int = 2) -> float:
@@ -256,6 +281,35 @@ def _pin_lessons(lyric: str, index: int, notes: LessonNotes) -> list[str]:
     return pins
 
 
+def _track_sentence_metrics(
+    env: TrackEnvelope,
+    section: str,
+    mv_start: float,
+    mv_end: float,
+    his_legato: float | None,
+) -> dict[str, Any]:
+    off = float(env.section_offsets_vs_mv.get(section, env.global_offset_vs_mv))
+    t0 = mv_start + off
+    t1 = mv_end + off
+    onset = onset_softness(env.times_sec, env.rms_db, t0, t1)
+    fade = phrase_end_fade(env.times_sec, env.rms_db, t0, t1)
+    mask = (env.times_sec >= t0) & (env.times_sec < t1)
+    leg = compute_legato_detail(env.times_sec[mask], env.rms_db[mask], env.voiced[mask]) if int(np.sum(mask)) >= 12 else None
+    leg_score = leg.score if leg else None
+    delta = round(float(his_legato - leg_score), 1) if (his_legato is not None and leg_score is not None) else None
+    return {
+        "track_start": round(t0, 2),
+        "track_end": round(t1, 2),
+        "offset_vs_mv_sec": round(off, 3),
+        "head_minus_mid_db": round(onset.head_minus_mid_db, 2) if onset else None,
+        "fade_sec": round(fade.fade_sec, 3) if (fade and fade.fade_sec is not None) else None,
+        "fade_sharp": fade.sharp if fade else None,
+        "legato_score": leg_score,
+        "dip_depth_db": leg.dip_depth_db if leg else None,
+        "you_minus_track_legato": delta,
+    }
+
+
 def analyze_sentences(
     *,
     cues: list[CaptionCue],
@@ -267,6 +321,9 @@ def analyze_sentences(
     voiced: np.ndarray | None = None,
     pitch: PitchTrack | None = None,
     compute_pitch_stats: bool = False,
+    ref_comparison: ReferenceComparison | None = None,
+    mv_envelope: TrackEnvelope | None = None,
+    live_envelope: TrackEnvelope | None = None,
 ) -> list[SentenceRow]:
     windows = sentence_windows(cues, alignment, scheme)
     has_audio = times_sec is not None and rms_db is not None
@@ -280,6 +337,10 @@ def analyze_sentences(
         fade_dict = None
         breaks_dict = None
         pitch_stats = None
+        legato_val: float | None = None
+        legato_det_dict: dict[str, Any] | None = None
+        ref_cmp_dict: dict[str, Any] | None = None
+        live_cmp_dict: dict[str, Any] | None = None
         parts: list[str] = []
         judge = "skip"
 
@@ -291,6 +352,16 @@ def analyze_sentences(
             onset = onset_softness(times_sec, rms_db, his0, his1)
             fade = phrase_end_fade(times_sec, rms_db, his0, his1)
             breaks = mid_phrase_breaks(times_sec, voiced_mask, his0, his1)
+            win_mask = (times_sec >= his0) & (times_sec < his1)
+            if int(np.sum(win_mask)) >= 12:
+                leg_det = compute_legato_detail(
+                    times_sec[win_mask],
+                    rms_db[win_mask],
+                    voiced_mask[win_mask],
+                )
+                if leg_det is not None:
+                    legato_val = leg_det.score
+                    legato_det_dict = leg_det.as_dict()
             if onset is not None:
                 onset_dict = {
                     "head_minus_mid_db": onset.head_minus_mid_db,
@@ -309,6 +380,52 @@ def analyze_sentences(
                 breaks_dict = {"count": breaks.count, "gaps": [list(g) for g in breaks.gaps]}
             if compute_pitch_stats and pitch is not None:
                 pitch_stats = window_cents_stats(pitch.times_sec, pitch.cents_error, his0, his1)
+            if ref_comparison is not None or mv_envelope is not None:
+                mv_stats = (
+                    _track_sentence_metrics(mv_envelope, window["section"], cue.mv_start, cue.mv_end, legato_val)
+                    if mv_envelope is not None
+                    else {}
+                )
+                ref_cents_stats = None
+                if ref_comparison is not None:
+                    ref_cents_stats = window_cents_stats(
+                        times_sec[: len(ref_comparison.cents_vs_ref)],
+                        ref_comparison.cents_vs_ref,
+                        his0,
+                        his1,
+                    )
+                    if not mv_stats:
+                        ref_rms = ref_comparison.aligned_ref_rms_db
+                        ref_onset = onset_softness(times_sec[: len(ref_rms)], ref_rms, his0, his1)
+                        ref_fade = phrase_end_fade(times_sec[: len(ref_rms)], ref_rms, his0, his1)
+                        mv_stats = {
+                            "head_minus_mid_db": round(ref_onset.head_minus_mid_db, 2) if ref_onset else None,
+                            "fade_sec": round(ref_fade.fade_sec, 3) if (ref_fade and ref_fade.fade_sec is not None) else None,
+                            "legato_score": None,
+                            "dip_depth_db": None,
+                            "you_minus_track_legato": None,
+                        }
+                ref_cmp_dict = {
+                    "transposition_semitones": ref_comparison.transposition.semitones_int if ref_comparison else None,
+                    "transposition_confidence": ref_comparison.transposition.confidence if ref_comparison else None,
+                    "ref_head_minus_mid_db": mv_stats.get("head_minus_mid_db"),
+                    "ref_fade_sec": mv_stats.get("fade_sec"),
+                    "ref_legato_score": mv_stats.get("legato_score"),
+                    "ref_dip_depth_db": mv_stats.get("dip_depth_db"),
+                    "you_minus_mv_legato": mv_stats.get("you_minus_track_legato"),
+                    "median_cents_vs_ref": round(ref_cents_stats["median"], 1) if ref_cents_stats else None,
+                    "mean_abs_cents": round(ref_cents_stats["mean_abs"], 1) if ref_cents_stats else None,
+                    "pct_le_50": round(ref_cents_stats["pct_le_50"], 1) if ref_cents_stats else None,
+                    "matched_frames": ref_cents_stats["n"] if ref_cents_stats else 0,
+                }
+            if live_envelope is not None:
+                live_cmp_dict = _track_sentence_metrics(
+                    live_envelope,
+                    window["section"],
+                    cue.mv_start,
+                    cue.mv_end,
+                    legato_val,
+                )
             if skip:
                 parts = [skip]
                 judge = "skip"
@@ -319,13 +436,34 @@ def analyze_sentences(
                 else:
                     parts.append("句頭：未能判斷")
                 if fade is not None:
-                    parts.append(fade.summary_zh())
+                    fade_str = fade.summary_zh()
+                    ref_fades = []
+                    if ref_cmp_dict and ref_cmp_dict.get("ref_fade_sec") is not None:
+                        ref_fades.append(f"MV {ref_cmp_dict['ref_fade_sec']:.2f}s")
+                    if live_cmp_dict and live_cmp_dict.get("fade_sec") is not None:
+                        ref_fades.append(f"Live {live_cmp_dict['fade_sec']:.2f}s")
+                    if ref_fades:
+                        fade_str += f"（對照：{' / '.join(ref_fades)}）"
+                    parts.append(fade_str)
                 else:
                     parts.append("尾音：未能判斷")
                 if breaks is not None:
                     parts.append(breaks.summary_zh())
                 else:
                     parts.append("句中：未能判斷")
+                if legato_val is not None:
+                    dip_txt = f"，低谷 {legato_det_dict['dip_depth_db']:.1f} dB" if legato_det_dict else ""
+                    leg_str = f"線條連貫：{legato_val:.0f}/100（V2{dip_txt}）"
+                    cmp_bits = []
+                    if ref_cmp_dict and ref_cmp_dict.get("ref_legato_score") is not None:
+                        d_mv = ref_cmp_dict["you_minus_mv_legato"]
+                        cmp_bits.append(f"MV {ref_cmp_dict['ref_legato_score']:.0f} ({d_mv:+.0f})")
+                    if live_cmp_dict and live_cmp_dict.get("legato_score") is not None:
+                        d_lv = live_cmp_dict["you_minus_track_legato"]
+                        cmp_bits.append(f"Live {live_cmp_dict['legato_score']:.0f} ({d_lv:+.0f})")
+                    if cmp_bits:
+                        leg_str += "｜對照 " + " / ".join(cmp_bits)
+                    parts.append(leg_str)
         else:
             parts = ["未能判斷：未附錄音，只輸出時間窗"]
             judge = "skip"
@@ -358,6 +496,10 @@ def analyze_sentences(
                 judge=judge,
                 timing_confidence=window["timing_confidence"],
                 lesson_pins=_pin_lessons(window["lyric"], window["i"], lesson_notes),
+                legato_score=legato_val,
+                legato_detail=legato_det_dict,
+                reference_comparison=ref_cmp_dict,
+                live_comparison=live_cmp_dict,
             )
         )
     return rows
@@ -419,32 +561,171 @@ def render_markdown(
     return "".join(lines)
 
 
-def _envelope_from_wav(path: Path) -> tuple[np.ndarray, np.ndarray, PitchTrack]:
-    wav = load_wav(path)
-    track = track_pitch(wav.samples, wav.sample_rate, prefer_crepe=False)
-    hop = track.hop_length or 256
-    times, rms = frame_rms_db(wav.samples, wav.sample_rate, hop_length=hop)
-    return times, rms, track
+def _envelope_from_audio(path: Path, *, sample_rate: int = 22050) -> tuple[np.ndarray, int, np.ndarray, np.ndarray, PitchTrack]:
+    wav = load_audio(path, sample_rate=sample_rate, cache_dir=LOCAL_CACHE_DIR)
+    hop = 256
+    track = yin_f0_hz(wav.samples, wav.sample_rate, frame_length=1024 if wav.sample_rate <= 24000 else 2048, hop_length=hop)
+    times, rms = frame_rms_db(wav.samples, wav.sample_rate, hop_length=hop, frame_length=1024 if wav.sample_rate <= 24000 else 2048)
+    return wav.samples, wav.sample_rate, times, rms, track
+
+
+def _build_track_envelope(
+    audio_path: Path,
+    *,
+    label: str,
+    enable_demucs: bool = False,
+    section_offsets_vs_mv: dict[str, float] | None = None,
+    global_offset_vs_mv: float = 0.0,
+) -> tuple[TrackEnvelope, np.ndarray, int]:
+    sep = separate_vocals(
+        audio_path,
+        enable_demucs=enable_demucs,
+        allow_fallback=True,
+        sample_rate=22050,
+        stems_dir=STEMS_DIR,
+        cache_dir=LOCAL_CACHE_DIR,
+    )
+    wav = sep.audio
+    hop = 256
+    frame_len = 1024 if wav.sample_rate <= 24000 else 2048
+    track = yin_f0_hz(wav.samples, wav.sample_rate, frame_length=frame_len, hop_length=hop)
+    times, rms = frame_rms_db(wav.samples, wav.sample_rate, hop_length=hop, frame_length=frame_len)
+    n = min(len(times), len(track.voiced))
+    env = TrackEnvelope(
+        label=label,
+        path=str(audio_path),
+        stem_method=sep.method,
+        times_sec=times[:n],
+        rms_db=rms[:n],
+        voiced=np.asarray(track.voiced[:n], dtype=bool),
+        section_offsets_vs_mv=dict(section_offsets_vs_mv or {}),
+        global_offset_vs_mv=float(global_offset_vs_mv),
+    )
+    return env, wav.samples, wav.sample_rate
 
 
 def run_sentence_analysis(
     *,
     vtt_path: Path,
-    alignment: Alignment,
+    alignment: Alignment | None,
     profile: SentenceProfile,
     audio_path: Path | None = None,
     compute_pitch_stats: bool = False,
     take_label: str | None = None,
+    ref_audio_path: Path | None = None,
+    live_audio_path: Path | None = None,
+    auto_align: bool = False,
+    auto_pause: bool = False,
+    enable_demucs: bool = False,
+    transpose_semitones: float | None = None,
 ) -> dict[str, Any]:
     cues = parse_webvtt(vtt_path, skip_lyric_prefixes=profile.skip_lyric_prefixes)
     times = rms = voiced = None
     pitch = None
+    his_samples = None
+    his_sr = None
+    auto_align_info = None
+    detected_pauses: list[tuple[float, float]] = []
+    ref_comparison: ReferenceComparison | None = None
+    mv_envelope: TrackEnvelope | None = None
+    live_envelope: TrackEnvelope | None = None
+    live_alignment_info: dict[str, Any] | None = None
+
     if audio_path is not None:
-        times, rms, pitch = _envelope_from_wav(audio_path)
-        if len(pitch.voiced) == len(times):
-            voiced = np.asarray(pitch.voiced[: len(times)], dtype=bool)
-        else:
-            voiced = _voiced_from_rms(rms)
+        his_samples, his_sr, times, rms, pitch = _envelope_from_audio(audio_path)
+        n = min(len(times), len(pitch.voiced))
+        times = times[:n]
+        rms = rms[:n]
+        voiced = np.asarray(pitch.voiced[:n], dtype=bool)
+
+        mv_samples_raw = None
+        mv_sr_raw = None
+        if ref_audio_path is not None:
+            ref_raw = load_audio(ref_audio_path, sample_rate=his_sr, cache_dir=LOCAL_CACHE_DIR)
+            mv_samples_raw = ref_raw.samples
+            mv_sr_raw = ref_raw.sample_rate
+
+        if auto_align and mv_samples_raw is not None and mv_sr_raw is not None:
+            est = estimate_offset_sec(his_samples, his_sr, mv_samples_raw, mv_sr_raw)
+            auto_align_info = est.as_dict()
+            existing_pause = alignment.pause_his_sec if alignment else None
+            existing_note = alignment.pause_note if alignment else None
+            alignment = Alignment(
+                his_vs_mv_sec=est.his_vs_ref_sec,
+                pause_his_sec=existing_pause,
+                pause_note=existing_note,
+            )
+
+        if auto_pause:
+            detected_pauses = detect_long_pauses(times, voiced)
+            if detected_pauses and alignment is not None and alignment.pause_his_sec is None:
+                p0, p1 = detected_pauses[0]
+                alignment = Alignment(
+                    his_vs_mv_sec=alignment.his_vs_mv_sec,
+                    pause_his_sec=(p0, p1),
+                    pause_note=f"自動偵測停唱窗：{p0:.1f}–{p1:.1f}s（skip，不加第二個偏移）",
+                )
+
+        if alignment is None:
+            raise ValueError("Alignment offset is required unless --auto-align and --ref-audio are provided.")
+
+        if ref_audio_path is not None:
+            ref_comparison = compare_against_reference(
+                his_samples=his_samples,
+                his_sr=his_sr,
+                his_track=pitch,
+                his_rms_db=rms,
+                ref_audio_path=ref_audio_path,
+                offset_sec=alignment.his_vs_mv_sec,
+                enable_demucs=enable_demucs,
+                prefer_crepe=False,
+                transpose_semitones=transpose_semitones,
+                cache_dir=LOCAL_CACHE_DIR,
+                stems_dir=STEMS_DIR,
+            )
+            mv_envelope, _, _ = _build_track_envelope(
+                ref_audio_path,
+                label="mv",
+                enable_demucs=enable_demucs,
+                section_offsets_vs_mv={},
+                global_offset_vs_mv=0.0,
+            )
+
+        if live_audio_path is not None:
+            live_raw = load_audio(live_audio_path, sample_rate=his_sr, cache_dir=LOCAL_CACHE_DIR)
+            if mv_samples_raw is not None and mv_sr_raw is not None:
+                live_global, live_sec_offsets = estimate_section_offsets_sec(
+                    live_raw.samples,
+                    live_raw.sample_rate,
+                    mv_samples_raw,
+                    mv_sr_raw,
+                    profile.section_scheme.starts_mv,
+                )
+            else:
+                # Align Live against singer timeline, then subtract singer's MV offset
+                live_vs_his = estimate_offset_sec(live_raw.samples, live_raw.sample_rate, his_samples, his_sr)
+                live_vs_mv_val = round(live_vs_his.his_vs_ref_sec + alignment.his_vs_mv_sec, 3)
+                live_global = live_vs_his
+                live_sec_offsets = {k: live_vs_mv_val for k in profile.section_scheme.starts_mv}
+            live_envelope, _, _ = _build_track_envelope(
+                live_audio_path,
+                label="live",
+                enable_demucs=enable_demucs,
+                section_offsets_vs_mv=live_sec_offsets,
+                global_offset_vs_mv=live_global.his_vs_ref_sec if mv_samples_raw is not None else list(live_sec_offsets.values())[0],
+            )
+            live_alignment_info = {
+                "live_path": str(live_audio_path),
+                "stem_method": live_envelope.stem_method,
+                "global_offset_vs_mv_sec": live_envelope.global_offset_vs_mv,
+                "section_offsets_vs_mv_sec": live_sec_offsets,
+                "alignment_confidence": live_global.confidence,
+                "peak_zscore": live_global.peak_zscore,
+            }
+
+    if alignment is None:
+        raise ValueError("Alignment offset is required.")
+
     rows = analyze_sentences(
         cues=cues,
         alignment=alignment,
@@ -455,7 +736,39 @@ def run_sentence_analysis(
         voiced=voiced,
         pitch=pitch,
         compute_pitch_stats=compute_pitch_stats,
+        ref_comparison=ref_comparison,
+        mv_envelope=mv_envelope,
+        live_envelope=live_envelope,
     )
+    row_dicts = [row.as_dict() for row in rows]
+    ok_rows = [r for r in row_dicts if r["judge"] == "ok"]
+    top_drills = rank_drill_sentences(ok_rows, limit=3)
+
+    # Compute aggregate legato summary across ok rows (You vs MV vs Live)
+    you_legs = [r["legato_score"] for r in ok_rows if r.get("legato_score") is not None]
+    mv_legs = [
+        r["reference_comparison"]["ref_legato_score"]
+        for r in ok_rows
+        if (r.get("reference_comparison") or {}).get("ref_legato_score") is not None
+    ]
+    live_legs = [
+        r["live_comparison"]["legato_score"]
+        for r in ok_rows
+        if (r.get("live_comparison") or {}).get("legato_score") is not None
+    ]
+    legato_summary = {
+        "version": "v2_calibrated",
+        "you_median": round(float(np.median(you_legs)), 1) if you_legs else None,
+        "mv_median": round(float(np.median(mv_legs)), 1) if mv_legs else None,
+        "live_median": round(float(np.median(live_legs)), 1) if live_legs else None,
+        "you_minus_mv_median": round(float(np.median(you_legs) - np.median(mv_legs)), 1)
+        if (you_legs and mv_legs)
+        else None,
+        "you_minus_live_median": round(float(np.median(you_legs) - np.median(live_legs)), 1)
+        if (you_legs and live_legs)
+        else None,
+    }
+
     report = {
         "song": profile.title,
         "song_id": profile.song_id,
@@ -466,20 +779,38 @@ def run_sentence_analysis(
             "note": "正數＝同一句喺你錄音較遲；全首用固定偏移。停唱唔會加第二個偏移。",
             "pause_his_sec": list(alignment.pause_his_sec) if alignment.pause_his_sec else None,
             "pause_note": alignment.pause_note,
+            "auto_align": auto_align_info,
+            "detected_pauses": [list(p) for p in detected_pauses] if detected_pauses else None,
         },
+        "reference_summary": ref_comparison.summary_dict() if ref_comparison else None,
+        "live_summary": live_alignment_info,
+        "legato_summary": legato_summary,
+        "top_drill_sentences": top_drills,
         "section_starts_mv": profile.section_scheme.starts_mv,
         "section_note": profile.section_scheme.note,
         "section_scheme_id": "lyric_structure_inferred",
         "does_not_replace_song_json_sections": True,
         "lesson_notes": list(profile.lesson_notes.notes),
         "pitch_policy": profile.pitch_policy,
-        "rows": [row.as_dict() for row in rows],
+        "rows": row_dicts,
         "caveats": [
             PITCH_VERDICT_OMITTED,
             "尾音急收門檻 fade_sec < 0.12s；以逐句淡出秒數為準。",
             alignment.pause_note or "停唱窗係 skip，唔係第二個 lag。",
         ],
     }
+    extra_caveats: list[str] = []
+    if legato_summary["you_median"] is not None:
+        bits = [f"你中位 {legato_summary['you_median']:.1f}/100"]
+        if legato_summary["mv_median"] is not None:
+            bits.append(f"MV {legato_summary['mv_median']:.1f} ({legato_summary['you_minus_mv_median']:+.1f})")
+        if legato_summary["live_median"] is not None:
+            bits.append(f"Live {legato_summary['live_median']:.1f} ({legato_summary['you_minus_live_median']:+.1f})")
+        extra_caveats.append("V2 線條連貫度總覽（100ms 平滑包絡＋字間低谷深度＋≥0.18s 真斷氣）：" + "｜".join(bits))
+    if live_alignment_info:
+        sec_txt = "、".join(f"{k} {v:+.2f}s" for k, v in live_alignment_info["section_offsets_vs_mv_sec"].items())
+        extra_caveats.append(f"Live 分段對齊（相對 MV）：{sec_txt}")
+
     report["markdown"] = render_markdown(
         title=profile.title,
         take_label=take_label,
@@ -487,5 +818,6 @@ def run_sentence_analysis(
         scheme=profile.section_scheme,
         lesson_notes=profile.lesson_notes,
         rows=rows,
+        extra_caveats=extra_caveats,
     )
     return report

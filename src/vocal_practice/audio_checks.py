@@ -87,22 +87,6 @@ def load_wav(path: Path) -> WavAudio:
 
 def check_audio(path: Path) -> AudioReport:
     suffix = path.suffix.lower()
-    if suffix != ".wav":
-        return AudioReport(
-            path=str(path),
-            readable=False,
-            sample_rate=None,
-            channels=None,
-            duration_sec=None,
-            sample_format=None,
-            peak_abs=None,
-            clipped_samples=None,
-            clipped_ratio=None,
-            errors=[
-                f"Phase 1 audio check only decodes WAV without extra codecs; got {suffix}. "
-                "Convert a copy for analysis and keep the original in original_audio_file."
-            ],
-        )
     if not path.is_file():
         return AudioReport(
             path=str(path),
@@ -117,8 +101,23 @@ def check_audio(path: Path) -> AudioReport:
             errors=[f"File not found: {path}"],
         )
 
+    warnings: list[str] = []
+    errors: list[str] = []
+
     try:
-        wav = load_wav(path)
+        if suffix == ".wav":
+            wav = load_wav(path)
+        else:
+            from vocal_practice.audio_io import SUPPORTED_EXTENSIONS, load_audio
+
+            if suffix not in SUPPORTED_EXTENSIONS:
+                raise AudioCheckError(
+                    f"Unsupported audio format {suffix}; supported: {', '.join(sorted(SUPPORTED_EXTENSIONS))}."
+                )
+            wav = load_audio(path)
+            warnings.append(
+                f"decoded {suffix} via transcoder copy; keep the original file in original_audio_file"
+            )
     except AudioCheckError as exc:
         return AudioReport(
             path=str(path),
@@ -138,8 +137,6 @@ def check_audio(path: Path) -> AudioReport:
     peak = float(np.max(np.abs(samples))) if len(samples) else 0.0
     clipped = int(np.sum(np.abs(samples) >= CLIP_ABS_FLOAT))
     ratio = float(clipped / len(samples)) if len(samples) else 0.0
-    warnings: list[str] = []
-    errors: list[str] = []
 
     if wav.sample_rate < MIN_SAMPLE_RATE:
         errors.append(f"sample_rate {wav.sample_rate} Hz is below {MIN_SAMPLE_RATE} Hz")

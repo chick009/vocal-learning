@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from vocal_practice.analysis.captions import parse_webvtt
+from vocal_practice.analysis.compare import compare_sentence_reports, compare_song_takes, load_json
 from vocal_practice.analysis.optional_backends import describe_optional_stack
 from vocal_practice.analysis.pipeline import empty_metrics, write_analysis
 from vocal_practice.analysis.sentences import (
@@ -18,13 +19,17 @@ from vocal_practice.analysis.sentences import (
     sentence_windows,
 )
 from vocal_practice.audio_checks import check_audio
+from vocal_practice.dashboard import build_cross_song_dashboard
 from vocal_practice.filenames import FilenameError, build_filename, validate_filename
 from vocal_practice.fixtures import write_fixture_wav
-from vocal_practice.paths import DATA_DIR, REPO_ROOT, SONGS_DIR, UI_DIR
+from vocal_practice.ingest import ingest_take
+from vocal_practice.onboard import onboard_song
+from vocal_practice.paths import DATA_DIR, LOCAL_SONGS_DIR, REPO_ROOT, SONGS_DIR, UI_DIR
 from vocal_practice.schema_validate import (
     assert_schema_matches_taxonomy,
     validate_song_file,
 )
+from vocal_practice.server import serve_studio
 
 
 def _print_json(payload: Any) -> None:
@@ -96,6 +101,7 @@ def cmd_audio_check(args: argparse.Namespace) -> int:
 def cmd_analyze(args: argparse.Namespace) -> int:
     wav = Path(args.audio)
     song = Path(args.song) if args.song else None
+    ref_audio = Path(args.ref_audio) if getattr(args, "ref_audio", None) else None
     try:
         result = write_analysis(
             wav,
@@ -104,6 +110,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             bpm=args.bpm,
             enable_demucs=args.demucs,
             sample_data=args.sample_data,
+            ref_audio_path=ref_audio,
+            offset_sec=getattr(args, "offset", None),
+            transpose_semitones=getattr(args, "transpose", None),
         )
     except Exception as exc:
         print(f"analyze failed: {exc}", file=sys.stderr)
@@ -204,7 +213,12 @@ def cmd_sentences_windows(args: argparse.Namespace) -> int:
 def cmd_sentences_analyze(args: argparse.Namespace) -> int:
     try:
         profile = _load_profile(args)
-        alignment = _alignment_from_args(args, profile)
+        auto_align = bool(getattr(args, "auto_align", False))
+        ref_audio = Path(args.ref_audio) if getattr(args, "ref_audio", None) else None
+        if auto_align and ref_audio is not None and not getattr(args, "take", None) and getattr(args, "offset", None) is None:
+            alignment = None
+        else:
+            alignment = _alignment_from_args(args, profile)
     except ValueError as exc:
         print(f"invalid: {exc}", file=sys.stderr)
         return 1
@@ -220,6 +234,8 @@ def cmd_sentences_analyze(args: argparse.Namespace) -> int:
     take_label = None
     if args.take:
         take_label = (profile.takes.get(args.take) or {}).get("label", args.take)
+    elif audio is not None:
+        take_label = audio.stem
     try:
         report = run_sentence_analysis(
             vtt_path=vtt,
@@ -228,6 +244,12 @@ def cmd_sentences_analyze(args: argparse.Namespace) -> int:
             audio_path=audio,
             compute_pitch_stats=args.include_pitch_stats,
             take_label=take_label,
+            ref_audio_path=ref_audio,
+            live_audio_path=Path(args.live_audio) if getattr(args, "live_audio", None) else None,
+            auto_align=auto_align,
+            auto_pause=bool(getattr(args, "auto_pause", False)),
+            enable_demucs=bool(getattr(args, "demucs", False)),
+            transpose_semitones=getattr(args, "transpose", None),
         )
     except Exception as exc:
         print(f"sentences analyze failed: {exc}", file=sys.stderr)
@@ -249,28 +271,97 @@ def cmd_sentences_analyze(args: argparse.Namespace) -> int:
     return 0
 
 
-class _UiHandler(SimpleHTTPRequestHandler):
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, directory=str(REPO_ROOT), **kwargs)
+def cmd_ingest(args: argparse.Namespace) -> int:
+    tags = [t.strip() for t in (args.tags or "").split(",") if t.strip()]
+    warmed_up = True if args.warmed_up else (False if args.no_warmed_up else None)
+    passed = True if args.passed else (False if args.failed else None)
+    try:
+        result = ingest_take(
+            audio_path=Path(args.audio),
+            song_path=Path(args.song),
+            section_ref=args.section,
+            date_str=args.date,
+            take_id=args.take_id,
+            raw_text=args.note or "",
+            marker_tags=tags or None,
+            marker_sec=args.marker_sec,
+            marker_lyric=args.marker_lyric,
+            marker_fix=args.marker_fix,
+            rpe=args.rpe,
+            fatigue=args.fatigue,
+            warmed_up=warmed_up,
+            passed=passed,
+            has_backing_bleed=args.bleed,
+            bpm=args.bpm,
+            ref_audio_path=Path(args.ref_audio) if args.ref_audio else None,
+            live_audio_path=Path(args.live_audio) if getattr(args, "live_audio", None) else None,
+            offset_sec=args.offset,
+            transpose_semitones=args.transpose,
+            enable_demucs=args.demucs,
+            vtt_path=Path(args.vtt) if args.vtt else None,
+            profile_path=Path(args.profile) if args.profile else None,
+            auto_align=args.auto_align,
+            out_song_path=Path(args.out_song) if args.out_song else None,
+            mark_milestone=args.milestone,
+        )
+    except Exception as exc:
+        print(f"ingest failed: {exc}", file=sys.stderr)
+        return 1
+    _print_json(result)
+    return 0
 
-    def log_message(self, fmt: str, *args: Any) -> None:
-        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    try:
+        if args.song:
+            doc = load_json(Path(args.song))
+            result = compare_song_takes(doc, args.a, args.b, section_id=args.section)
+            _print_json(result)
+            return 0
+        rep_a = load_json(Path(args.a))
+        rep_b = load_json(Path(args.b))
+        result = compare_sentence_reports(rep_a, rep_b)
+        if args.out_md:
+            Path(args.out_md).write_text(result["markdown"], encoding="utf-8")
+        if args.format == "md":
+            sys.stdout.write(result["markdown"])
+        else:
+            _print_json({k: v for k, v in result.items() if k != "markdown"})
+        return 0
+    except Exception as exc:
+        print(f"compare failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_onboard(args: argparse.Namespace) -> int:
+    try:
+        result = onboard_song(
+            title=args.title,
+            artist=args.artist or "",
+            song_id=args.song_id,
+            bpm=args.bpm,
+            target_key=args.key,
+            folder=Path(args.folder) if args.folder else None,
+            youtube_url=args.youtube,
+            vtt_path=Path(args.vtt) if args.vtt else None,
+            lesson_notes=args.note or [],
+            out_dir=Path(args.out_dir) if args.out_dir else LOCAL_SONGS_DIR,
+        )
+    except Exception as exc:
+        print(f"onboard failed: {exc}", file=sys.stderr)
+        return 1
+    _print_json(result)
+    return 0
+
+
+def cmd_dashboard(args: argparse.Namespace) -> int:
+    payload = build_cross_song_dashboard(include_sample_data=not args.no_sample)
+    _print_json(payload)
+    return 0
 
 
 def cmd_ui(args: argparse.Namespace) -> int:
-    if not UI_DIR.is_dir():
-        print(f"UI directory missing: {UI_DIR}", file=sys.stderr)
-        return 1
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), _UiHandler)
-    url = f"http://127.0.0.1:{args.port}/ui/"
-    print(f"Serving {REPO_ROOT}")
-    print(f"Open {url}")
-    print(f"Song JSON: {DATA_DIR / 'songs'}")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nstopped")
-    return 0
+    return serve_studio(host="127.0.0.1", port=args.port)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -306,14 +397,74 @@ def build_parser() -> argparse.ArgumentParser:
     audio_check.add_argument("path")
     audio_check.set_defaults(func=cmd_audio_check)
 
-    analyze = sub.add_parser("analyze", help="Phase 2 skeleton: pitch, cents, RMS, onsets")
-    analyze.add_argument("audio", help="WAV path")
+    analyze = sub.add_parser("analyze", help="Acoustic analysis: pitch, cents, RMS, onsets, reference diff")
+    analyze.add_argument("audio", help="Audio path (.wav, .m4a, .mp3, etc.)")
     analyze.add_argument("--song", help="Song JSON to write acoustic_metrics into")
     analyze.add_argument("--take-id")
     analyze.add_argument("--bpm", type=float)
     analyze.add_argument("--demucs", action="store_true", help="Attempt optional Demucs (skipped if missing)")
+    analyze.add_argument("--ref-audio", help="Reference MV/Live vocal audio for alignment, transposition & dynamics diff")
+    analyze.add_argument("--offset", type=float, help="Explicit his_vs_ref offset in seconds")
+    analyze.add_argument("--transpose", type=float, help="Explicit transposition semitones (singer - reference)")
     analyze.add_argument("--sample-data", action="store_true")
     analyze.set_defaults(func=cmd_analyze)
+
+    ingest = sub.add_parser("ingest", help="Plan A zero-friction intake: decode, check, analyze, coach & update song JSON")
+    ingest.add_argument("audio", help="Recording path (.m4a, .wav, .mp3, etc.)")
+    ingest.add_argument("--song", required=True, help="Song JSON path")
+    ingest.add_argument("--section", required=True, help="Section id or name (e.g. chorus, sec_chorus, 副歌)")
+    ingest.add_argument("--date", help="ISO date YYYY-MM-DD (default: today)")
+    ingest.add_argument("--take-id", help="Explicit take id (default: next tXX)")
+    ingest.add_argument("--note", default="", help="Raw spoken/typed practice reflection")
+    ingest.add_argument("--tags", help="Comma-separated controlled weakness tags")
+    ingest.add_argument("--marker-sec", type=float, default=0.0, help="Section-relative marker seconds")
+    ingest.add_argument("--marker-lyric", help="Optional lyric excerpt for marker")
+    ingest.add_argument("--marker-fix", help="Optional concrete fix cue for marker")
+    ingest.add_argument("--rpe", type=int, help="Effort RPE 1-10")
+    ingest.add_argument("--fatigue", type=int, help="Vocal fatigue 0-10")
+    ingest.add_argument("--warmed-up", action="store_true")
+    ingest.add_argument("--no-warmed-up", action="store_true")
+    ingest.add_argument("--passed", action="store_true")
+    ingest.add_argument("--failed", action="store_true")
+    ingest.add_argument("--bleed", action="store_true", help="Recording has speaker backing bleed")
+    ingest.add_argument("--bpm", type=float)
+    ingest.add_argument("--ref-audio", help="MV reference track for alignment & transposition comparison")
+    ingest.add_argument("--live-audio", help="Live MP3/WAV reference track for MV vs Live sentence comparison")
+    ingest.add_argument("--offset", type=float, help="Explicit singer-minus-ref offset seconds")
+    ingest.add_argument("--transpose", type=float, help="Explicit transposition semitones")
+    ingest.add_argument("--demucs", action="store_true")
+    ingest.add_argument("--vtt", help="WebVTT captions path")
+    ingest.add_argument("--profile", help="Sentence profile JSON path")
+    ingest.add_argument("--auto-align", action="store_true", help="Auto-estimate offset against --ref-audio")
+    ingest.add_argument("--out-song", help="Output song JSON path (default: data/local/songs/<name>)")
+    ingest.add_argument("--milestone", choices=("baseline", "breakthrough", "current_best"))
+    ingest.set_defaults(func=cmd_ingest)
+
+    compare = sub.add_parser("compare", help="Compare two sentence reports or two takes in a song JSON")
+    compare.add_argument("a", help="Earlier sentence report JSON path (or take_id A when --song is passed)")
+    compare.add_argument("b", help="Newer sentence report JSON path (or take_id B when --song is passed)")
+    compare.add_argument("--song", help="Song JSON path to compare two take IDs")
+    compare.add_argument("--section", help="Optional section id/name when using --song")
+    compare.add_argument("--format", choices=("json", "md"), default="md")
+    compare.add_argument("--out-md", help="Optional path to save Markdown comparison")
+    compare.set_defaults(func=cmd_compare)
+
+    onboard = sub.add_parser("onboard", help="Onboard a new song from a local folder or YouTube URL")
+    onboard.add_argument("--title", required=True, help="Song title")
+    onboard.add_argument("--artist", default="", help="Artist name")
+    onboard.add_argument("--song-id", help="Canonical hyphenated song_id")
+    onboard.add_argument("--bpm", type=float)
+    onboard.add_argument("--key", help="Target key (e.g. Gb, Original)")
+    onboard.add_argument("--folder", help="Local folder containing MV/Live/Backing/Takes/VTT")
+    onboard.add_argument("--youtube", help="YouTube URL to fetch captions via yt-dlp if installed")
+    onboard.add_argument("--vtt", help="Explicit WebVTT captions path")
+    onboard.add_argument("--note", action="append", help="Initial lesson/focus note (repeatable)")
+    onboard.add_argument("--out-dir", help="Output directory for song JSON (default: data/local/songs)")
+    onboard.set_defaults(func=cmd_onboard)
+
+    dash = sub.add_parser("dashboard", help="Cross-song Vocal Bottleneck Profile & RPE/accuracy trends")
+    dash.add_argument("--no-sample", action="store_true", help="Exclude sample_data fixtures")
+    dash.set_defaults(func=cmd_dashboard)
 
     fixtures = sub.add_parser("fixtures", help="Build synthetic sample audio (not a human take)")
     fixtures_sub = fixtures.add_subparsers(dest="fixtures_command", required=True)
@@ -358,7 +509,13 @@ def build_parser() -> argparse.ArgumentParser:
     sent_analyze.add_argument("--offset", type=float)
     sent_analyze.add_argument("--take", help="Take id in the profile (e.g. 1202)")
     sent_analyze.add_argument("--pause-his", help="Singer-timeline pause window start,end")
-    sent_analyze.add_argument("--audio", help="Local WAV of the take (not stored in git)")
+    sent_analyze.add_argument("--audio", help="Local audio of the take (.wav, .m4a, .mp3; not stored in git)")
+    sent_analyze.add_argument("--ref-audio", help="Reference MV audio for auto-align & comparison")
+    sent_analyze.add_argument("--live-audio", help="Reference Live audio for section-aligned MV vs Live comparison")
+    sent_analyze.add_argument("--auto-align", action="store_true", help="Auto-estimate his_vs_mv offset against --ref-audio")
+    sent_analyze.add_argument("--auto-pause", action="store_true", help="Auto-detect long non-singing pauses on singer timeline")
+    sent_analyze.add_argument("--demucs", action="store_true", help="Use Demucs for reference vocal separation if installed")
+    sent_analyze.add_argument("--transpose", type=float, help="Explicit transposition semitones (singer - reference)")
     sent_analyze.add_argument(
         "--allow-missing-audio",
         action="store_true",

@@ -8,9 +8,10 @@
 
 | 路線圖 | 本倉庫 | 狀態 |
 |---|---|---|
-| **Phase 1** 數據底座與基礎音訊入庫 | JSON Schema、標籤表、Grok Bot system prompt、錄音衛生、CLI（檔名／schema／WAV 檢查） | 完成 |
-| **Phase 2** 聲學分析管線 | 離線 Python：YIN 音高、音分、長音漂移、RMS／動態、onset；可選 CREPE／Demucs／Praat；**逐句分析**（VTT + 常數偏移） | 骨架可用；重型模型非硬依賴 |
-| **Phase 3** 互動式練唱 UI | 本地單曲頁：練前提示、紅黃綠段落地圖、takes＋markers、音高／響度圖 | 骨架；未做三軌播放器／全局儀表板／A-B |
+| **Phase 1** 數據底座與基礎音訊入庫 | JSON Schema、標籤表、Grok Bot system prompt、錄音衛生、CLI（檔名／schema／`.wav`/`.m4a`/`.mp3` 檢查） | 完成 |
+| **Phase 2** 聲學分析管線 | 離線 Python：YIN（修訂版）／可選 CREPE、自動對齊（Auto-Offset）＋自動移調偵測、Demucs／中心聲道人聲提取、原唱對照動態差、線條連貫度／頻譜擠卡代理、逐句分析＋§4.2 主觀×客觀交叉驗證 | 完成（重型模型可選） |
+| **Phase 3** 互動式練唱 Studio UI | 本地 API 伺服器（支援 HTTP Range 串流）：自動發現歌曲、同步多軌播放器（個人／MV／Live／伴奏）、雙軌音高／響度疊圖、單句 A-B Loop、Baseline vs Best A/B、即時寫入標記、跨歌弱點儀表板 | 完成 |
+| **Agent 閉環** | `vocalctl ingest`、`vocalctl compare`、`vocalctl onboard`、`vocalctl dashboard` ＋ `.agent/skills/song-learning-coach/SKILL.md` | 完成 |
 
 ## 快速開始
 
@@ -39,6 +40,30 @@ python3 -m vocal_practice sentences analyze --take 1202 --allow-missing-audio --
 ```
 
 逐句分析細節見 [docs/sentence-analysis.md](docs/sentence-analysis.md)。Take 1202 嘅偏移係 `--offset`／profile 參數（量到 +5.596s），唔好把個人錄音或 MV／Live 音檔 commit 入庫。
+
+### Plan A–C 進階指令（零摩擦入庫、原唱對照、跨 Take 對比、開新歌與儀表板）
+
+```bash
+# 1. 一鍵開新歌（從本地資料夾或 YouTube 抓字幕）
+vocalctl onboard --title "在夜里跳舞" --artist "單依純" --song-id "zai-ye-li-tiao-wu" \
+  --bpm 89 --key "Gb" --folder "sample/在夜裡跳舞"
+
+# 2. 零摩擦入庫個人錄音（支援 .m4a / .mp3 / .wav，自動轉碼保留原檔＋自動對齊＋移調＋教練交叉診斷）
+vocalctl ingest "sample/在夜裡跳舞/在夜裡跳舞 1202.m4a" \
+  --song "data/local/songs/zai-ye-li-tiao-wu.json" --section "verse1" \
+  --rpe 6 --fatigue 3 --warmed-up --bleed --tags "breath_support,diction" \
+  --ref-audio "sample/在夜裡跳舞/在夜裡跳舞_MV.mp3" --auto-align \
+  --profile "data/lyrics/zai-ye-li-tiao-wu.sentence-profile.json"
+
+# 3. 跨 Take 逐句進步對比
+vocalctl compare take1_sentences.json take2_sentences.json --format md
+
+# 4. 跨歌曲弱點畫像與 RPE 趨勢
+vocalctl dashboard
+
+# 5. 啟動互動式練唱 Studio UI（支援多軌同步播放、單句 A-B Loop、雙軌疊圖、即時寫入筆記）
+python3 -m vocal_practice ui --port 8765
+```
 
 本地 UI（瀏覽器打開印出嘅網址）：
 

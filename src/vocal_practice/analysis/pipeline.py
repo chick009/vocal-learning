@@ -14,9 +14,13 @@ from vocal_practice.analysis.optional_backends import (
     parselmouth_mod,
 )
 from vocal_practice.analysis.pitch import PitchTrack, track_pitch
+from vocal_practice.analysis.reference import ReferenceComparison, compare_against_reference
+from vocal_practice.analysis.separation import separate_vocals
+from vocal_practice.analysis.voice_quality import analyze_voice_quality
 from vocal_practice.audio_checks import load_wav
+from vocal_practice.audio_io import load_audio
 from vocal_practice.filenames import parse_filename
-from vocal_practice.paths import ANALYTICS_DIR, REPO_ROOT
+from vocal_practice.paths import ANALYTICS_DIR, LOCAL_CACHE_DIR, REPO_ROOT, STEMS_DIR
 from vocal_practice.schema_validate import validate_curves_document, validate_song_document
 
 IN_TUNE_CENTS = 25.0
@@ -61,8 +65,39 @@ def _longest_voiced_run(voiced: np.ndarray) -> tuple[int, int] | None:
     return best
 
 
+def _longest_steady_note_run(track: PitchTrack, max_step_cents: float = 90.0) -> tuple[int, int] | None:
+    """Find the longest voiced run staying within one melodic note (avoids spanning whole phrases)."""
+    voiced = track.voiced
+    f0 = track.f0_hz
+    best: tuple[int, int] | None = None
+    start: int | None = None
+    anchor_hz: float | None = None
+    for i in range(len(voiced)):
+        valid = bool(voiced[i]) and np.isfinite(f0[i]) and f0[i] > 0
+        if valid and start is None:
+            start = i
+            anchor_hz = float(f0[i])
+        elif valid and start is not None and anchor_hz is not None:
+            diff_c = abs(1200.0 * np.log2(float(f0[i]) / anchor_hz))
+            if diff_c > max_step_cents:
+                if best is None or (i - start) > (best[1] - best[0]):
+                    best = (start, i)
+                start = i
+                anchor_hz = float(f0[i])
+        elif (not valid) and start is not None:
+            if best is None or (i - start) > (best[1] - best[0]):
+                best = (start, i)
+            start = None
+            anchor_hz = None
+    if start is not None:
+        end = len(voiced)
+        if best is None or (end - start) > (best[1] - best[0]):
+            best = (start, end)
+    return best
+
+
 def sustain_pitch_drift_cents(track: PitchTrack) -> float | None:
-    run = _longest_voiced_run(track.voiced)
+    run = _longest_steady_note_run(track)
     if run is None:
         return None
     start, end = run
@@ -144,12 +179,55 @@ def maybe_hnr_db(samples: np.ndarray, sample_rate: int) -> tuple[float | None, s
         return None, f"parselmouth_hnr_failed:{exc}"
 
 
-def maybe_separate_vocals(wav_path: Path, enable_demucs: bool) -> tuple[Path, str | None, str | None]:
+def _merge_tension_windows(
+    pitch_windows: list[dict[str, Any]],
+    harsh_windows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    used_harsh: set[int] = set()
+    for pw in pitch_windows:
+        overlapped = False
+        s0, e0 = float(pw["start_sec"]), float(pw["end_sec"])
+        for idx, hw in enumerate(harsh_windows):
+            hs, he = float(hw["start_sec"]), float(hw["end_sec"])
+            if min(e0, he) > max(s0, hs):
+                overlapped = True
+                used_harsh.add(idx)
+                s0 = min(s0, hs)
+                e0 = max(e0, he)
+        merged.append(
+            {
+                "start_sec": round(s0, 2),
+                "end_sec": round(e0, 2),
+                "reason": "pitch_sag_and_spectral_harshness" if overlapped else pw["reason"],
+            }
+        )
+    for idx, hw in enumerate(harsh_windows):
+        if idx not in used_harsh:
+            merged.append(hw)
+    merged.sort(key=lambda item: item["start_sec"])
+    return merged
+
+
+def maybe_separate_vocals(
+    wav_path: Path,
+    enable_demucs: bool,
+    *,
+    stems_dir: Path | None = None,
+    cache_dir: Path | None = None,
+) -> tuple[Path, str | None, str | None]:
     if not enable_demucs:
         return wav_path, "skipped", None
-    if demucs_mod is None:
-        return wav_path, "skipped", "demucs_not_installed"
-    return wav_path, "skipped", "demucs_installed_but_not_invoked_in_skeleton"
+    res = separate_vocals(
+        wav_path,
+        enable_demucs=True,
+        allow_fallback=False,
+        stems_dir=stems_dir or STEMS_DIR,
+        cache_dir=cache_dir or LOCAL_CACHE_DIR,
+    )
+    if res.wav_path is not None:
+        return res.wav_path, res.method, res.reason
+    return wav_path, res.method, res.reason
 
 
 def analyze_wav(
@@ -159,14 +237,28 @@ def analyze_wav(
     enable_demucs: bool = False,
     prefer_crepe: bool = True,
     sample_data: bool = False,
+    ref_audio_path: Path | None = None,
+    offset_sec: float | None = None,
+    transpose_semitones: float | None = None,
+    sample_rate: int | None = None,
 ) -> dict[str, Any]:
     wav_path = wav_path.resolve()
-    audio = load_wav(wav_path)
     work_path, stem_status, stem_reason = maybe_separate_vocals(wav_path, enable_demucs)
-    if work_path != wav_path:
+    if work_path.suffix.lower() == ".wav" and sample_rate is None:
         audio = load_wav(work_path)
+    else:
+        audio = load_audio(
+            work_path,
+            sample_rate=sample_rate or 44100,
+            cache_dir=LOCAL_CACHE_DIR,
+        )
 
+    hop_length = 256 if audio.sample_rate <= 24000 else 512 if len(audio.samples) / audio.sample_rate > 25.0 else 256
     track = track_pitch(audio.samples, audio.sample_rate, prefer_crepe=prefer_crepe)
+    if track.tracker == "yin_numpy" and hop_length != track.hop_length:
+        from vocal_practice.analysis.pitch import yin_f0_hz
+
+        track = yin_f0_hz(audio.samples, audio.sample_rate, hop_length=hop_length)
     rms_times, rms_db = frame_rms_db(audio.samples, audio.sample_rate, hop_length=track.hop_length or 256)
     n = min(len(track.times_sec), len(rms_db))
     times = track.times_sec[:n]
@@ -180,14 +272,43 @@ def analyze_wav(
     if stem_reason:
         reasons["stem_separation"] = stem_reason
 
+    ref_comparison: ReferenceComparison | None = None
+    if ref_audio_path is not None:
+        ref_comparison = compare_against_reference(
+            his_samples=audio.samples,
+            his_sr=audio.sample_rate,
+            his_track=track,
+            his_rms_db=rms_db,
+            ref_audio_path=Path(ref_audio_path).resolve(),
+            offset_sec=offset_sec,
+            enable_demucs=enable_demucs,
+            prefer_crepe=prefer_crepe,
+            transpose_semitones=transpose_semitones,
+            cache_dir=LOCAL_CACHE_DIR,
+            stems_dir=STEMS_DIR,
+        )
+
     in_tune = None
     mean_abs = None
-    if voiced.any():
+    if (
+        ref_comparison is not None
+        and ref_comparison.transposition.confidence >= 0.40
+        and ref_comparison.pitch_vs_ref_in_tune_pct is not None
+        and ref_comparison.pitch_vs_ref_mean_abs_cents is not None
+    ):
+        in_tune = ref_comparison.pitch_vs_ref_in_tune_pct
+        mean_abs = ref_comparison.pitch_vs_ref_mean_abs_cents
+    elif voiced.any():
         voiced_cents = cents[voiced]
         voiced_cents = voiced_cents[np.isfinite(voiced_cents)]
         if voiced_cents.size:
             in_tune = float(np.mean(np.abs(voiced_cents) <= IN_TUNE_CENTS) * 100.0)
             mean_abs = float(np.mean(np.abs(voiced_cents)))
+            if ref_comparison is not None and ref_comparison.transposition.confidence < 0.40:
+                reasons["pitch_vs_reference"] = (
+                    f"low_transposition_confidence ({ref_comparison.transposition.confidence:.2f}); "
+                    "using nearest-12TET fallback until clean stem separation (Demucs) is available"
+                )
         else:
             reasons["pitch_in_tune_pct"] = "no_finite_cents"
             reasons["mean_abs_cents_error"] = "no_finite_cents"
@@ -217,15 +338,33 @@ def analyze_wav(
     if hnr is None and hnr_reason:
         reasons["hnr_db"] = hnr_reason
 
-    reasons["alignment_offset_ms"] = "no_reference_or_backing_track"
-    reasons["ref_dynamic_gap_db"] = "no_reference_envelope"
+    if ref_comparison is not None:
+        alignment_offset_ms = ref_comparison.alignment_offset_ms
+        ref_dyn_gap = ref_comparison.ref_dynamic_gap_db
+        if ref_dyn_gap is None:
+            reasons["ref_dynamic_gap_db"] = "reference_dynamic_range_unavailable"
+    else:
+        alignment_offset_ms = None
+        ref_dyn_gap = None
+        reasons["alignment_offset_ms"] = "no_reference_or_backing_track"
+        reasons["ref_dynamic_gap_db"] = "no_reference_envelope"
+
+    vq = analyze_voice_quality(
+        audio.samples,
+        audio.sample_rate,
+        times,
+        rms,
+        voiced,
+        f0,
+        hop_length=track.hop_length or 256,
+    )
 
     windows = tension_windows(track)
     if windows is None:
         reasons["tension_flag_windows"] = "no_voiced_frames"
         windows_out: list[dict[str, Any]] | None = None
     else:
-        windows_out = windows
+        windows_out = _merge_tension_windows(windows, vq.harshness_windows)
 
     parsed = None
     try:
@@ -235,36 +374,61 @@ def analyze_wav(
         curves_name = f"{wav_path.stem}_curves.json"
         reasons["filename"] = "audio filename is not the Phase 1 convention; curves still written"
 
+    # Downsample very long full-song curves to ~2000 frames max for responsive browser charts
+    step = max(1, n // 2400) if n > 2400 else 1
+    idx_slice = slice(0, n, step)
+    c_times = times[idx_slice]
+    c_f0 = f0[idx_slice]
+    c_voiced = voiced[idx_slice]
+    c_cents = cents[idx_slice]
+    c_rms = rms[idx_slice]
+
     curves = {
         "schema_version": "1.0.0",
         "sample_data": sample_data,
         "time_base": "section_relative",
         "audio_file": wav_path.name,
         "sample_rate": audio.sample_rate,
-        "hop_length": int(track.hop_length or 256),
+        "hop_length": int((track.hop_length or 256) * step),
         "pitch_tracker": track.tracker,
-        "times_sec": [float(x) for x in times],
-        "f0_hz": [None if not voiced[i] or not np.isfinite(f0[i]) else float(f0[i]) for i in range(n)],
+        "times_sec": [round(float(x), 4) for x in c_times],
+        "f0_hz": [None if not c_voiced[i] or not np.isfinite(c_f0[i]) else round(float(c_f0[i]), 2) for i in range(len(c_times))],
         "cents_error": [
-            None if not voiced[i] or not np.isfinite(cents[i]) else float(cents[i]) for i in range(n)
+            None if not c_voiced[i] or not np.isfinite(c_cents[i]) else round(float(c_cents[i]), 2) for i in range(len(c_times))
         ],
-        "voiced": [bool(v) for v in voiced],
-        "rms_db": [None if not np.isfinite(rms[i]) else float(rms[i]) for i in range(n)],
-        "onsets_sec": [float(x) for x in onsets],
+        "voiced": [bool(v) for v in c_voiced],
+        "rms_db": [None if not np.isfinite(c_rms[i]) else round(float(c_rms[i]), 2) for i in range(len(c_times))],
+        "onsets_sec": [round(float(x), 4) for x in onsets],
         "notes": "Frame times are seconds from file start, which must be the section start (0.0s).",
     }
     curve_errors = validate_curves_document(curves)
     if curve_errors:
         raise ValueError("curves JSON failed schema: " + "; ".join(curve_errors))
 
+    ref_curves_sidecar = None
+    if ref_comparison is not None:
+        r_f0 = ref_comparison.aligned_ref_f0_transposed_hz[:n][idx_slice]
+        r_rms = ref_comparison.aligned_ref_rms_db[:n][idx_slice]
+        r_cents = ref_comparison.cents_vs_ref[:n][idx_slice]
+        ref_curves_sidecar = {
+            "reference_path": ref_comparison.reference_path,
+            "stem_method": ref_comparison.stem_method,
+            "offset_sec": ref_comparison.offset.his_vs_ref_sec,
+            "transposition": ref_comparison.transposition.as_dict(),
+            "times_sec": curves["times_sec"],
+            "ref_f0_transposed_hz": [None if not np.isfinite(v) else round(float(v), 2) for v in r_f0],
+            "ref_rms_db": [None if not np.isfinite(v) else round(float(v), 2) for v in r_rms],
+            "cents_vs_ref": [None if not np.isfinite(v) else round(float(v), 2) for v in r_cents],
+        }
+
     metrics = {
-        "alignment_offset_ms": None,
+        "alignment_offset_ms": alignment_offset_ms,
         "pitch_in_tune_pct": in_tune,
         "mean_abs_cents_error": mean_abs,
         "sustain_pitch_drift_cents": drift,
         "vibrato_rate_hz": vibrato,
         "dynamic_range_db": dyn,
-        "ref_dynamic_gap_db": None,
+        "ref_dynamic_gap_db": ref_dyn_gap,
         "avg_timing_offset_ms": timing,
         "hnr_db": hnr,
         "tension_flag_windows": windows_out,
@@ -279,6 +443,9 @@ def analyze_wav(
         "curves": curves,
         "curves_name": curves_name,
         "parsed": parsed,
+        "voice_quality": vq.as_dict(),
+        "reference_summary": ref_comparison.summary_dict() if ref_comparison else None,
+        "ref_curves": ref_curves_sidecar,
     }
 
 
@@ -298,17 +465,34 @@ def write_analysis(
     enable_demucs: bool = False,
     sample_data: bool = False,
     analytics_dir: Path | None = None,
+    ref_audio_path: Path | None = None,
+    offset_sec: float | None = None,
+    transpose_semitones: float | None = None,
+    curve_uri_prefix: str = "analytics",
 ) -> dict[str, Any]:
     result = analyze_wav(
         wav_path,
         bpm=bpm,
         enable_demucs=enable_demucs,
         sample_data=sample_data,
+        ref_audio_path=ref_audio_path,
+        offset_sec=offset_sec,
+        transpose_semitones=transpose_semitones,
     )
     out_dir = analytics_dir or ANALYTICS_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
     curves_path = out_dir / result["curves_name"]
     curves_path.write_text(json.dumps(result["curves"], indent=2), encoding="utf-8")
+
+    result["metrics"]["curve_data_uri"] = f"{curve_uri_prefix.rstrip('/')}/{result['curves_name']}"
+
+    ref_curves_path = None
+    if result.get("ref_curves") is not None:
+        ref_name = result["curves_name"].replace("_curves.json", "_ref_curves.json")
+        if ref_name == result["curves_name"]:
+            ref_name = f"{Path(result['curves_name']).stem}_ref.json"
+        ref_curves_path = out_dir / ref_name
+        ref_curves_path.write_text(json.dumps(result["ref_curves"], indent=2), encoding="utf-8")
 
     updated_song = None
     if song_path is not None:
@@ -326,8 +510,11 @@ def write_analysis(
     return {
         "audio": str(wav_path),
         "curves_path": _relpath(curves_path),
+        "ref_curves_path": _relpath(ref_curves_path) if ref_curves_path else None,
         "song_path": updated_song,
         "metrics": {k: v for k, v in result["metrics"].items() if k != "optional_stack"},
+        "voice_quality": result.get("voice_quality"),
+        "reference_summary": result.get("reference_summary"),
         "pitch_tracker": result["metrics"]["pitch_tracker"],
         "optional_stack": result["metrics"]["optional_stack"],
     }
