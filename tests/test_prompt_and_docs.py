@@ -1,7 +1,6 @@
 from vocal_practice.paths import REPO_ROOT
 from vocal_practice.taxonomy import tag_ids
 
-
 REQUIRED_TAGS = {
     "breath_support",
     "throat_tension",

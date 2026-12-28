@@ -1,4 +1,5 @@
 const STATUS_ZH = { red: "紅 · 未過關", yellow: "黃 · 練習中", green: "綠 · 穩定" };
+const NOTE_NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
 
 const state = {
   songList: [],
@@ -8,6 +9,8 @@ const state = {
   curves: null,
   refCurves: null,
   activeTrack: "take",
+  playbackRate: 1,
+  // loopA / loopB are always stored in singer-timeline seconds for cross-track consistency
   loopA: null,
   loopB: null,
   loopEnabled: false,
@@ -15,6 +18,11 @@ const state = {
   sentenceFilter: "all",
   dashboard: null,
 };
+
+let pendingMetadataHandler = null;
+let rafId = null;
+const curveCacheCanvas = document.createElement("canvas");
+let curveCacheValid = false;
 
 const el = {
   select: document.getElementById("song-select"),
@@ -53,6 +61,21 @@ const el = {
   dashTrends: document.getElementById("dash-trends"),
 };
 
+function esc(value) {
+  return String(value == null ? "" : value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function midiToNote(midi) {
+  const m = Math.round(midi);
+  const oct = Math.floor(m / 12) - 1;
+  return `${NOTE_NAMES[((m % 12) + 12) % 12]}${oct}`;
+}
+
 function fmtTime(pair) {
   if (!pair || pair[0] == null) return "—";
   const end = pair[1] == null ? "?" : Number(pair[1]).toFixed(1);
@@ -72,9 +95,11 @@ function currentTake() {
 }
 
 function currentTakeExtra() {
+  const sec = currentSection();
   const take = currentTake();
-  if (!take || !state.payload) return null;
-  return (state.payload.take_extras || {})[take.audio_file] || null;
+  if (!sec || !take || !state.payload) return null;
+  const extras = state.payload.take_extras || {};
+  return extras[take.audio_file] || extras[`${sec.id}_${take.id}`] || null;
 }
 
 function currentOffsetSec() {
@@ -88,26 +113,43 @@ function currentOffsetSec() {
   return 0;
 }
 
+function toTrackTime(singerSec) {
+  const off = currentOffsetSec();
+  return state.activeTrack === "take" ? Math.max(0, singerSec) : Math.max(0, singerSec - off);
+}
+
+function toSingerTime(trackSec) {
+  const off = currentOffsetSec();
+  return state.activeTrack === "take" ? Math.max(0, trackSec) : Math.max(0, trackSec + off);
+}
+
 async function fetchJson(url) {
-  const res = await fetch(url);
-  if (!res.ok) return null;
-  return res.json();
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
 }
 
 /* ---- TABS ---- */
+async function switchTab(target) {
+  document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === target));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.add("hidden"));
+  const panel = document.getElementById(`tab-${target}`);
+  if (panel) panel.classList.remove("hidden");
+  if (target === "dashboard") {
+    await loadDashboard();
+  } else if (target === "sentences") {
+    renderSentencesTab();
+  } else if (target === "workspace") {
+    drawCurves();
+  }
+}
+
 document.querySelectorAll(".tab").forEach((btn) => {
-  btn.addEventListener("click", async () => {
-    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
-    const target = btn.dataset.tab;
-    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.add("hidden"));
-    document.getElementById(`tab-${target}`).classList.remove("hidden");
-    if (target === "dashboard") {
-      await loadDashboard();
-    } else if (target === "sentences") {
-      renderSentencesTab();
-    }
-  });
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
 
 /* ---- RENDER WORKSPACE ---- */
@@ -149,9 +191,9 @@ function renderCoach() {
     el.coachInsights.innerHTML = insights
       .map(
         (ins) => `
-      <div class="insight-box ${ins.kind}">
-        <strong>${ins.title_zh}</strong>
-        <span>${ins.detail_zh}</span>
+      <div class="insight-box ${esc(ins.kind)}">
+        <strong>${esc(ins.title_zh)}</strong>
+        <span>${esc(ins.detail_zh)}</span>
       </div>`,
       )
       .join("");
@@ -168,16 +210,23 @@ function renderCoach() {
           (d) => `
         <div class="drill-item">
           <div>
-            <strong>第 ${d.i} 句「${d.lyric}」</strong>
-            <div class="hint">${(d.reasons || []).join(" · ")}</div>
+            <strong>第 ${esc(d.i)} 句「${esc(d.lyric)}」</strong>
+            <div class="hint">${esc((d.reasons || []).join(" · "))}</div>
           </div>
-          <button type="button" class="btn-sm" onclick="window.loopSentence(${d.his_start}, ${d.his_end})">🔁 Loop</button>
+          <button type="button" class="btn-sm js-loop-btn" data-loop-start="${esc(d.his_start)}" data-loop-end="${esc(d.his_end)}">🔁 Loop</button>
         </div>`,
         )
         .join("");
   } else {
     el.drillSentences.innerHTML = "";
   }
+}
+
+function clearLoopState() {
+  state.loopA = null;
+  state.loopB = null;
+  state.loopEnabled = false;
+  updateLoopUI();
 }
 
 function renderMap() {
@@ -188,10 +237,12 @@ function renderMap() {
       node.type = "button";
       node.className = `sec ${section.status}${section.id === state.sectionId ? " active" : ""}`;
       const rpeTxt = section.latest_rpe != null ? ` · RPE ${section.latest_rpe}` : "";
-      node.innerHTML = `<strong>${section.name}</strong><small>${STATUS_ZH[section.status] || section.status}${rpeTxt}<br>MV ${fmtTime(section.sync_timestamps_sec && section.sync_timestamps_sec.mv)} · ${section.takes.length} take(s)</small>`;
+      node.innerHTML = `<strong>${esc(section.name)}</strong><small>${esc(STATUS_ZH[section.status] || section.status)}${esc(rpeTxt)}<br>MV ${esc(fmtTime(section.sync_timestamps_sec && section.sync_timestamps_sec.mv))} · ${esc(section.takes.length)} take(s)</small>`;
       node.addEventListener("click", () => {
+        el.audio.pause();
         state.sectionId = section.id;
         state.takeIndex = Math.max(0, section.takes.length - 1);
+        clearLoopState();
         renderAll();
       });
       return node;
@@ -242,11 +293,12 @@ function renderTakes() {
 
   const markers = (take.markers || [])
     .map((marker) => {
-      const tags = marker.tags.map((tag) => `<span class="tag">${tag}</span>`).join("");
-      const lyric = marker.lyric ? `「${marker.lyric}」 ` : "";
-      const fix = marker.fix ? `<div class="hint">修正：${marker.fix}</div>` : "";
-      return `<div class="marker-row" onclick="window.seekAudio(${marker.sec})">
-        <strong>${marker.sec.toFixed(1)}s</strong> ${lyric}${marker.note}
+      const tags = (marker.tags || []).map((tag) => `<span class="tag">${esc(tag)}</span>`).join("");
+      const lyric = marker.lyric ? `「${esc(marker.lyric)}」 ` : "";
+      const fix = marker.fix ? `<div class="hint">修正：${esc(marker.fix)}</div>` : "";
+      const secNum = Number(marker.sec || 0);
+      return `<div class="marker-row js-seek-row" data-seek="${esc(secNum)}">
+        <strong>${esc(secNum.toFixed(1))}s</strong> ${lyric}${esc(marker.note)}
         <div class="tags">${tags}</div>${fix}
       </div>`;
     })
@@ -254,8 +306,8 @@ function renderTakes() {
 
   el.takes.innerHTML = `
     <div class="take">
-      <p class="hint">${session}</p>
-      <div class="raw">${take.raw_text || "(無文字筆記)"}</div>
+      <p class="hint">${esc(session)}</p>
+      <div class="raw">${esc(take.raw_text || "(無文字筆記)")}</div>
       ${markers || "<p class='hint'>尚未有時間軸標記，可喺右邊快速釘選。</p>"}
     </div>`;
 }
@@ -269,6 +321,7 @@ function renderMetricsGrid() {
 
   if (!metrics) {
     el.metricsGrid.innerHTML = "<p class='hint'>無 acoustic_metrics。</p>";
+    el.refBadges.innerHTML = "";
     return;
   }
 
@@ -289,7 +342,7 @@ function renderMetricsGrid() {
       const reasons = metrics.unavailable_reasons || {};
       const valStr = t.v != null ? `${Number(t.v).toFixed(1)}${t.unit}` : "—";
       const sub = t.v == null ? reasons.all || reasons[t.key] || "未計" : "";
-      return `<div class="metric-tile"><div class="k">${t.k}</div><div class="v">${valStr}</div><div class="sub">${sub}</div></div>`;
+      return `<div class="metric-tile"><div class="k">${esc(t.k)}</div><div class="v">${esc(valStr)}</div><div class="sub">${esc(sub)}</div></div>`;
     })
     .join("");
 
@@ -297,13 +350,16 @@ function renderMetricsGrid() {
   const badges = [];
   if (refSum && refSum.transposition && refSum.transposition.semitones_int != null) {
     const st = refSum.transposition.semitones_int;
-    badges.push(`<span class="pill blue">自動移調對齊 ${st >= 0 ? "+" : ""}${st} 半音 (${(refSum.transposition.confidence * 100).toFixed(0)}%)</span>`);
+    badges.push(
+      `<span class="pill blue">自動移調對齊 ${esc(st >= 0 ? "+" : "")}${esc(st)} 半音 (${esc((refSum.transposition.confidence * 100).toFixed(0))}%)</span>`,
+    );
   }
   if (refSum && refSum.offset) {
-    badges.push(`<span class="pill">Offset ${refSum.offset.his_vs_ref_sec >= 0 ? "+" : ""}${refSum.offset.his_vs_ref_sec}s</span>`);
+    const off = refSum.offset.his_vs_ref_sec;
+    badges.push(`<span class="pill">Offset ${esc(off >= 0 ? "+" : "")}${esc(off)}s</span>`);
   }
   if (metrics.pitch_tracker) {
-    badges.push(`<span class="pill">Tracker: ${metrics.pitch_tracker}</span>`);
+    badges.push(`<span class="pill">Tracker: ${esc(metrics.pitch_tracker)}</span>`);
   }
   el.refBadges.innerHTML = badges.join("");
 }
@@ -325,62 +381,125 @@ function updateTrackButtons() {
   });
 }
 
-function loadActiveAudio(preserveTime = false, targetTimeSec = null) {
+function seekWhenReady(targetTimeSec, autoPlay) {
+  const applySeek = () => {
+    el.audio.playbackRate = state.playbackRate;
+    if (targetTimeSec != null && Number.isFinite(targetTimeSec)) {
+      const dur = Number.isFinite(el.audio.duration) ? el.audio.duration : null;
+      const clamped = dur != null ? Math.min(Math.max(0, targetTimeSec), Math.max(0, dur - 0.05)) : Math.max(0, targetTimeSec);
+      el.audio.currentTime = clamped;
+    }
+    if (autoPlay) {
+      el.audio.play().catch(() => {});
+    }
+    drawCurves();
+  };
+
+  if (pendingMetadataHandler) {
+    el.audio.removeEventListener("loadedmetadata", pendingMetadataHandler);
+    pendingMetadataHandler = null;
+  }
+
+  if (el.audio.readyState >= 1) {
+    applySeek();
+  } else {
+    pendingMetadataHandler = () => {
+      pendingMetadataHandler = null;
+      applySeek();
+    };
+    el.audio.addEventListener("loadedmetadata", pendingMetadataHandler, { once: true });
+  }
+}
+
+function loadActiveAudio(autoPlay = false, targetTimeSec = null) {
   const url = getTrackUrl(state.activeTrack);
   updateTrackButtons();
   if (!url) {
+    if (pendingMetadataHandler) {
+      el.audio.removeEventListener("loadedmetadata", pendingMetadataHandler);
+      pendingMetadataHandler = null;
+    }
+    el.audio.pause();
     el.audio.removeAttribute("src");
+    el.audio.load();
     el.playTime.textContent = "無音檔";
     return;
   }
-  const prevWasPlaying = !el.audio.paused;
   const fullUrl = new URL(url, window.location.origin).href;
-  if (el.audio.src !== fullUrl) {
+  const srcChanged = el.audio.src !== fullUrl;
+  if (srcChanged) {
     el.audio.src = url;
+    el.audio.load();
   }
-  if (targetTimeSec != null) {
-    el.audio.currentTime = Math.max(0, targetTimeSec);
-  }
-  if (preserveTime && prevWasPlaying) {
-    el.audio.play().catch(() => {});
-  }
+  seekWhenReady(targetTimeSec, autoPlay);
 }
 
 document.querySelectorAll(".btn-track").forEach((btn) => {
   btn.addEventListener("click", () => {
     const nextTrack = btn.dataset.track;
     if (nextTrack === state.activeTrack) return;
-    const prevTrack = state.activeTrack;
-    const offset = currentOffsetSec();
-    let t = el.audio.currentTime || 0;
-    // Sync timeline between Take and MV/Live using constant lag his_vs_mv_sec
-    if (prevTrack === "take" && (nextTrack === "mv" || nextTrack === "live" || nextTrack === "backing")) {
-      t = Math.max(0, t - offset);
-    } else if (prevTrack !== "take" && nextTrack === "take") {
-      t = Math.max(0, t + offset);
-    }
+    const wasPlaying = !el.audio.paused;
+    const singerNow = toSingerTime(el.audio.currentTime || 0);
     state.activeTrack = nextTrack;
-    loadActiveAudio(true, t);
+    const nextTime = toTrackTime(singerNow);
+    loadActiveAudio(wasPlaying, nextTime);
+    updateLoopUI();
   });
 });
 
 el.btnPlay.addEventListener("click", () => {
   if (!el.audio.src) return;
   if (el.audio.paused) {
+    el.audio.playbackRate = state.playbackRate;
     el.audio.play().catch(() => {});
   } else {
     el.audio.pause();
   }
 });
 
-el.audio.addEventListener("play", () => (el.btnPlay.textContent = "⏸ 暫停"));
-el.audio.addEventListener("pause", () => (el.btnPlay.textContent = "▶ 播放"));
+function startPlayheadLoop() {
+  if (rafId != null) return;
+  const tick = () => {
+    enforceLoopBounds();
+    updateTimeReadout();
+    drawCurves();
+    if (!el.audio.paused && !el.audio.ended) {
+      rafId = window.requestAnimationFrame(tick);
+    } else {
+      rafId = null;
+    }
+  };
+  rafId = window.requestAnimationFrame(tick);
+}
+
+function stopPlayheadLoop() {
+  if (rafId != null) {
+    window.cancelAnimationFrame(rafId);
+    rafId = null;
+  }
+}
+
+el.audio.addEventListener("play", () => {
+  el.btnPlay.textContent = "⏸ 暫停";
+  startPlayheadLoop();
+});
+el.audio.addEventListener("pause", () => {
+  el.btnPlay.textContent = "▶ 播放";
+  stopPlayheadLoop();
+  drawCurves();
+});
+el.audio.addEventListener("ended", () => {
+  el.btnPlay.textContent = "▶ 播放";
+  stopPlayheadLoop();
+  drawCurves();
+});
 
 document.querySelectorAll(".btn-rate").forEach((btn) => {
   btn.addEventListener("click", () => {
     document.querySelectorAll(".btn-rate").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
-    el.audio.playbackRate = Number(btn.dataset.rate);
+    state.playbackRate = Number(btn.dataset.rate) || 1;
+    el.audio.playbackRate = state.playbackRate;
   });
 });
 
@@ -388,8 +507,8 @@ function updateLoopUI() {
   el.btnLoopToggle.textContent = `A-B Loop: ${state.loopEnabled ? "開" : "關"}`;
   el.btnLoopToggle.classList.toggle("active", state.loopEnabled);
   if (state.loopA != null || state.loopB != null) {
-    const a = state.loopA != null ? `${state.loopA.toFixed(1)}s` : "?";
-    const b = state.loopB != null ? `${state.loopB.toFixed(1)}s` : "?";
+    const a = state.loopA != null ? `${toTrackTime(state.loopA).toFixed(1)}s` : "?";
+    const b = state.loopB != null ? `${toTrackTime(state.loopB).toFixed(1)}s` : "?";
     el.loopStatus.textContent = `[${a} → ${b}]`;
   } else {
     el.loopStatus.textContent = "";
@@ -398,11 +517,11 @@ function updateLoopUI() {
 }
 
 el.btnSetA.addEventListener("click", () => {
-  state.loopA = el.audio.currentTime || 0;
+  state.loopA = toSingerTime(el.audio.currentTime || 0);
   updateLoopUI();
 });
 el.btnSetB.addEventListener("click", () => {
-  state.loopB = el.audio.currentTime || 0;
+  state.loopB = toSingerTime(el.audio.currentTime || 0);
   if (state.loopA != null && state.loopB > state.loopA) state.loopEnabled = true;
   updateLoopUI();
 });
@@ -410,96 +529,116 @@ el.btnLoopToggle.addEventListener("click", () => {
   state.loopEnabled = !state.loopEnabled;
   updateLoopUI();
 });
-el.btnLoopClear.addEventListener("click", () => {
-  state.loopA = null;
-  state.loopB = null;
-  state.loopEnabled = false;
-  updateLoopUI();
-});
+el.btnLoopClear.addEventListener("click", () => clearLoopState());
 
-el.audio.addEventListener("timeupdate", () => {
-  const cur = el.audio.currentTime || 0;
-  const dur = el.audio.duration || 0;
-  el.playTime.textContent = `${cur.toFixed(1)}s / ${dur ? dur.toFixed(1) : "0.0"}s`;
+function enforceLoopBounds() {
   if (state.loopEnabled && state.loopA != null && state.loopB != null && state.loopB > state.loopA) {
-    if (cur >= state.loopB) {
-      el.audio.currentTime = state.loopA;
+    const trackA = toTrackTime(state.loopA);
+    const trackB = toTrackTime(state.loopB);
+    if (trackB > trackA && el.audio.currentTime >= trackB) {
+      el.audio.currentTime = trackA;
     }
   }
-  drawCurves();
-});
-
-window.seekAudio = function seekAudio(sec) {
-  if (!el.audio.src) return;
-  const t = state.activeTrack === "take" ? sec : Math.max(0, sec - currentOffsetSec());
-  el.audio.currentTime = Math.max(0, t);
-  el.audio.play().catch(() => {});
-};
-
-window.loopSentence = function loopSentence(hisStart, hisEnd) {
-  // Switch back to workspace player or keep playing in background
-  const useTake = Boolean(getTrackUrl("take"));
-  state.activeTrack = useTake ? "take" : getTrackUrl("mv") ? "mv" : state.activeTrack;
-  const offset = currentOffsetSec();
-  const a = state.activeTrack === "take" ? hisStart : Math.max(0, hisStart - offset);
-  const b = state.activeTrack === "take" ? hisEnd : Math.max(0, hisEnd - offset);
-  state.loopA = a;
-  state.loopB = b;
-  state.loopEnabled = true;
-  loadActiveAudio(false, a);
-  updateLoopUI();
-  el.audio.play().catch(() => {});
-};
-
-/* ---- DUAL-TRACK CURVES CANVAS ---- */
-function drawEmpty(message) {
-  const ctx = el.chart.getContext("2d");
-  ctx.clearRect(0, 0, el.chart.width, el.chart.height);
-  ctx.fillStyle = "#a9a497";
-  ctx.font = "15px sans-serif";
-  ctx.fillText(message, 24, el.chart.height / 2);
 }
 
-function drawCurves() {
-  const curves = state.curves;
-  if (!curves || !curves.times_sec || !curves.times_sec.length) {
-    const take = currentTake();
-    const metrics = take && take.acoustic_metrics;
-    const why = (metrics && metrics.unavailable_reasons && (metrics.unavailable_reasons.all || metrics.unavailable_reasons.curve_data_uri)) || "未有曲線檔";
-    drawEmpty(`未有可畫的曲線：${why}`);
+function updateTimeReadout() {
+  const cur = el.audio.currentTime || 0;
+  const dur = Number.isFinite(el.audio.duration) ? el.audio.duration : 0;
+  el.playTime.textContent = `${cur.toFixed(1)}s / ${dur ? dur.toFixed(1) : "0.0"}s`;
+}
+
+el.audio.addEventListener("timeupdate", () => {
+  enforceLoopBounds();
+  updateTimeReadout();
+  if (rafId == null) drawCurves();
+});
+
+function seekAudio(singerSec) {
+  if (!el.audio.src) return;
+  const target = toTrackTime(Number(singerSec) || 0);
+  seekWhenReady(target, true);
+}
+
+function loopSentence(hisStart, hisEnd) {
+  const start = Number(hisStart);
+  const end = Number(hisEnd);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return;
+  const useTake = Boolean(getTrackUrl("take"));
+  state.activeTrack = useTake ? "take" : getTrackUrl("mv") ? "mv" : state.activeTrack;
+  state.loopA = Math.max(0, start);
+  state.loopB = Math.max(state.loopA + 0.2, end);
+  state.loopEnabled = true;
+  switchTab("workspace");
+  loadActiveAudio(true, toTrackTime(state.loopA));
+  updateLoopUI();
+  el.chart.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+// Delegated listeners for markers & loop buttons (no inline onclick handlers)
+document.addEventListener("click", (ev) => {
+  const loopBtn = ev.target.closest(".js-loop-btn");
+  if (loopBtn) {
+    loopSentence(loopBtn.dataset.loopStart, loopBtn.dataset.loopEnd);
     return;
   }
+  const seekRow = ev.target.closest(".js-seek-row");
+  if (seekRow) {
+    seekAudio(seekRow.dataset.seek);
+  }
+});
 
+/* ---- DUAL-TRACK CURVES CANVAS (HiDPI + CACHED STATIC LAYER) ---- */
+const CHART_PAD_L = 56;
+const CHART_PAD_R = 16;
+
+function syncCanvasResolution(canvas) {
+  const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+  const cssW = Math.max(320, Math.round(canvas.clientWidth || 1060));
+  const cssH = 380;
+  const targetW = Math.round(cssW * dpr);
+  const targetH = Math.round(cssH * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+    curveCacheValid = false;
+  }
+  return { W: cssW, H: cssH, dpr };
+}
+
+function drawEmpty(message) {
+  const { W, H, dpr } = syncCanvasResolution(el.chart);
   const ctx = el.chart.getContext("2d");
-  const W = el.chart.width;
-  const H = el.chart.height;
-  const padL = 48;
-  const padR = 16;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = "#a9a497";
+  ctx.font = "15px sans-serif";
+  ctx.fillText(message, 24, H / 2);
+}
+
+function rebuildCurveCache(W, H, dpr) {
+  curveCacheCanvas.width = Math.round(W * dpr);
+  curveCacheCanvas.height = Math.round(H * dpr);
+  const ctx = curveCacheCanvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, W, H);
 
+  const curves = state.curves;
   const times = curves.times_sec;
   const t0 = times[0];
   const t1 = times[times.length - 1] || 1;
-  const xOf = (sec) => padL + ((sec - t0) / (t1 - t0 || 1)) * (W - padL - padR);
+  const xOf = (sec) => CHART_PAD_L + ((sec - t0) / (t1 - t0 || 1)) * (W - CHART_PAD_L - CHART_PAD_R);
 
-  // Highlight A-B loop band
-  if (state.loopA != null && state.loopB != null && state.loopB > state.loopA) {
-    const xa = xOf(state.loopA);
-    const xb = xOf(state.loopB);
-    ctx.fillStyle = "rgba(220, 197, 158, 0.12)";
-    ctx.fillRect(xa, 0, xb - xa, H);
-  }
-
-  // Divider line
   const midY = Math.floor(H * 0.54);
   ctx.strokeStyle = "#283244";
+  ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.moveTo(padL, midY);
-  ctx.lineTo(W - padR, midY);
+  ctx.moveTo(CHART_PAD_L, midY);
+  ctx.lineTo(W - CHART_PAD_R, midY);
   ctx.stroke();
 
-  // Top pane: Pitch (f0_hz on log/MIDI scale if refCurves present, else cents_error)
+  // Top pane: Pitch (MIDI note scale if refCurves present, else cents_error)
   const hasRef = Boolean(state.refCurves && state.refCurves.ref_f0_transposed_hz);
+  ctx.font = "11px monospace";
   if (hasRef) {
     const hisF0 = curves.f0_hz;
     const refF0 = state.refCurves.ref_f0_transposed_hz;
@@ -512,47 +651,95 @@ function drawCurves() {
     const mMax = Math.max(...(allM.length ? allM : [72])) + 1;
     const yPitch = (m) => 24 + (1 - (m - mMin) / (mMax - mMin || 1)) * (midY - 36);
 
-    // Draw reference pitch line (blue dashed)
+    // Subtle Y-axis note ticks
+    const stepM = Math.max(3, Math.ceil((mMax - mMin) / 4));
+    for (let m = Math.ceil(mMin); m <= mMax; m += stepM) {
+      const y = yPitch(m);
+      ctx.strokeStyle = "rgba(40, 50, 68, 0.55)";
+      ctx.beginPath();
+      ctx.moveTo(CHART_PAD_L, y);
+      ctx.lineTo(W - CHART_PAD_R, y);
+      ctx.stroke();
+      ctx.fillStyle = "#8a857a";
+      ctx.fillText(midiToNote(m), 8, y + 4);
+    }
+
+    // Reference pitch curve (blue)
     ctx.strokeStyle = "#5ea3e6";
     ctx.lineWidth = 1.6;
     ctx.beginPath();
     let started = false;
-    refM.forEach((m, i) => {
-      if (m == null) { started = false; return; }
+    for (let i = 0; i < refM.length; i++) {
+      const m = refM[i];
+      if (m == null) {
+        started = false;
+        continue;
+      }
       const x = xOf(times[i]);
       const y = yPitch(m);
-      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
-    });
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
-    // Draw singer pitch line (gold normal, coral red where |cents_vs_ref| > 25)
+    // Singer pitch batched into 2 paths (in-tune gold vs off-pitch coral)
+    const goldPath = new Path2D();
+    const redPath = new Path2D();
     for (let i = 1; i < hisM.length; i++) {
       if (hisM[i - 1] == null || hisM[i] == null) continue;
       if (times[i] - times[i - 1] > 0.25) continue;
       const err = centsRef[i];
-      ctx.strokeStyle = err != null && Math.abs(err) > 25 ? "#d95a4e" : "#dcc59e";
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(xOf(times[i - 1]), yPitch(hisM[i - 1]));
-      ctx.lineTo(xOf(times[i]), yPitch(hisM[i]));
-      ctx.stroke();
+      const p = err != null && Math.abs(err) > 25 ? redPath : goldPath;
+      p.moveTo(xOf(times[i - 1]), yPitch(hisM[i - 1]));
+      p.lineTo(xOf(times[i]), yPitch(hisM[i]));
     }
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "#dcc59e";
+    ctx.stroke(goldPath);
+    ctx.strokeStyle = "#d95a4e";
+    ctx.stroke(redPath);
   } else {
     const cents = curves.cents_error;
     const finiteC = cents.filter((v) => v != null);
     const cMin = Math.min(-50, ...(finiteC.length ? finiteC : [0]));
     const cMax = Math.max(50, ...(finiteC.length ? finiteC : [0]));
     const yC = (v) => 24 + (1 - (v - cMin) / (cMax - cMin || 1)) * (midY - 36);
+
+    [-50, 0, 50].forEach((tick) => {
+      if (tick < cMin - 5 || tick > cMax + 5) return;
+      const y = yC(tick);
+      ctx.strokeStyle = tick === 0 ? "rgba(220, 197, 158, 0.25)" : "rgba(40, 50, 68, 0.55)";
+      ctx.beginPath();
+      ctx.moveTo(CHART_PAD_L, y);
+      ctx.lineTo(W - CHART_PAD_R, y);
+      ctx.stroke();
+      ctx.fillStyle = "#8a857a";
+      ctx.fillText(`${tick > 0 ? "+" : ""}${tick}¢`, 8, y + 4);
+    });
+
     ctx.strokeStyle = "#dcc59e";
     ctx.lineWidth = 1.8;
     ctx.beginPath();
     let started = false;
-    cents.forEach((v, i) => {
-      if (v == null) { started = false; return; }
+    for (let i = 0; i < cents.length; i++) {
+      const v = cents[i];
+      if (v == null) {
+        started = false;
+        continue;
+      }
       const x = xOf(times[i]);
       const y = yC(v);
-      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
-    });
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
   }
 
@@ -562,19 +749,41 @@ function drawCurves() {
   const finiteR = [...rms, ...refRms].filter((v) => v != null);
   const rMin = Math.min(...(finiteR.length ? finiteR : [-60]));
   const rMax = Math.max(...(finiteR.length ? finiteR : [-10]));
-  const yRms = (v) => midY + 14 + (1 - (v - rMin) / (rMax - rMin || 1)) * (H - midY - 28);
+  const yRms = (v) => midY + 18 + (1 - (v - rMin) / (rMax - rMin || 1)) * (H - midY - 30);
+
+  // Y-axis dB ticks
+  const rMid = (rMin + rMax) / 2;
+  [rMax, rMid, rMin].forEach((val) => {
+    const y = yRms(val);
+    ctx.strokeStyle = "rgba(40, 50, 68, 0.45)";
+    ctx.beginPath();
+    ctx.moveTo(CHART_PAD_L, y);
+    ctx.lineTo(W - CHART_PAD_R, y);
+    ctx.stroke();
+    ctx.fillStyle = "#8a857a";
+    ctx.fillText(`${Math.round(val)}dB`, 6, y + 4);
+  });
 
   if (refRms.length) {
     ctx.strokeStyle = "rgba(94, 163, 230, 0.55)";
     ctx.lineWidth = 1.3;
     ctx.beginPath();
     let started = false;
-    refRms.forEach((v, i) => {
-      if (v == null) { started = false; return; }
+    for (let i = 0; i < refRms.length; i++) {
+      const v = refRms[i];
+      if (v == null) {
+        started = false;
+        continue;
+      }
       const x = xOf(times[i]);
       const y = yRms(v);
-      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
-    });
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
   }
 
@@ -582,12 +791,21 @@ function drawCurves() {
   ctx.lineWidth = 1.8;
   ctx.beginPath();
   let started = false;
-  rms.forEach((v, i) => {
-    if (v == null) { started = false; return; }
+  for (let i = 0; i < rms.length; i++) {
+    const v = rms[i];
+    if (v == null) {
+      started = false;
+      continue;
+    }
     const x = xOf(times[i]);
     const y = yRms(v);
-    if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
-  });
+    if (!started) {
+      ctx.moveTo(x, y);
+      started = true;
+    } else {
+      ctx.lineTo(x, y);
+    }
+  }
   ctx.stroke();
 
   // Markers
@@ -597,9 +815,65 @@ function drawCurves() {
     ctx.fillRect(xOf(m.sec), 10, 2, H - 20);
   });
 
-  // Playhead cursor
+  // Legend
+  ctx.fillStyle = "#a9a497";
+  ctx.font = "12px sans-serif";
+  ctx.fillText(
+    hasRef
+      ? "上圖：金線＝你嘅音高（紅＝偏離原唱 >±25¢）｜藍線＝原唱移調參考線"
+      : "上圖：金線＝音分偏差（相對最近十二平均律）",
+    CHART_PAD_L,
+    16,
+  );
+  ctx.fillText(
+    refRms.length ? "下圖：綠線＝你嘅響度 RMS dB｜淡藍線＝原唱響度包絡" : "下圖：綠線＝響度 RMS dB",
+    CHART_PAD_L,
+    midY + 13,
+  );
+
+  curveCacheValid = true;
+}
+
+function drawCurves() {
+  const curves = state.curves;
+  if (!curves || !curves.times_sec || !curves.times_sec.length) {
+    const take = currentTake();
+    const metrics = take && take.acoustic_metrics;
+    const why =
+      (metrics && metrics.unavailable_reasons && (metrics.unavailable_reasons.all || metrics.unavailable_reasons.curve_data_uri)) ||
+      "未有曲線檔";
+    drawEmpty(`未有可畫的曲線：${why}`);
+    return;
+  }
+
+  const { W, H, dpr } = syncCanvasResolution(el.chart);
+  if (!curveCacheValid) {
+    rebuildCurveCache(W, H, dpr);
+  }
+
+  const ctx = el.chart.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.drawImage(curveCacheCanvas, 0, 0, W, H);
+
+  const times = curves.times_sec;
+  const t0 = times[0];
+  const t1 = times[times.length - 1] || 1;
+  const xOf = (sec) => CHART_PAD_L + ((sec - t0) / (t1 - t0 || 1)) * (W - CHART_PAD_L - CHART_PAD_R);
+
+  // Highlight A-B loop band (stored in singer seconds -> directly matches curve axis)
+  if (state.loopA != null && state.loopB != null && state.loopB > state.loopA) {
+    const xa = Math.max(CHART_PAD_L, xOf(state.loopA));
+    const xb = Math.min(W - CHART_PAD_R, xOf(state.loopB));
+    if (xb > xa) {
+      ctx.fillStyle = "rgba(220, 197, 158, 0.14)";
+      ctx.fillRect(xa, 0, xb - xa, H);
+    }
+  }
+
+  // Playhead cursor (mapped to singer seconds)
   if (el.audio.src) {
-    const curSec = state.activeTrack === "take" ? el.audio.currentTime : el.audio.currentTime + currentOffsetSec();
+    const curSec = toSingerTime(el.audio.currentTime || 0);
     if (curSec >= t0 && curSec <= t1) {
       const px = xOf(curSec);
       ctx.strokeStyle = "#f3efe6";
@@ -610,34 +884,21 @@ function drawCurves() {
       ctx.stroke();
     }
   }
-
-  // Legend
-  ctx.fillStyle = "#a9a497";
-  ctx.font = "12px sans-serif";
-  ctx.fillText(
-    hasRef
-      ? "上圖：金線＝你嘅音高（紅點＝偏離原唱 >±25¢）｜藍線＝原唱移調參考線"
-      : "上圖：金線＝音分偏差（相對最近十二平均律）",
-    padL,
-    16,
-  );
-  ctx.fillText(
-    refRms.length ? "下圖：綠線＝你嘅響度 RMS dB｜淡藍線＝原唱響度包絡" : "下圖：綠線＝響度 RMS dB",
-    padL,
-    midY + 12,
-  );
 }
 
 el.chart.addEventListener("click", (ev) => {
   if (!state.curves || !state.curves.times_sec.length) return;
   const rect = el.chart.getBoundingClientRect();
-  const relX = (ev.clientX - rect.left) / rect.width;
-  const padFracL = 48 / el.chart.width;
-  const padFracR = 16 / el.chart.width;
-  const frac = Math.max(0, Math.min(1, (relX - padFracL) / (1 - padFracL - padFracR)));
+  const relX = ev.clientX - rect.left;
+  const frac = Math.max(0, Math.min(1, (relX - CHART_PAD_L) / Math.max(1, rect.width - CHART_PAD_L - CHART_PAD_R)));
   const times = state.curves.times_sec;
-  const sec = times[0] + frac * (times[times.length - 1] - times[0]);
-  window.seekAudio(sec);
+  const singerSec = times[0] + frac * (times[times.length - 1] - times[0]);
+  seekAudio(singerSec);
+});
+
+window.addEventListener("resize", () => {
+  curveCacheValid = false;
+  drawCurves();
 });
 
 /* ---- SENTENCES TAB ---- */
@@ -686,44 +947,44 @@ function renderSentencesTab() {
       <tbody>
         ${rows
           .map((r) => {
-            const onsetTxt = r.onset ? `${r.onset.head_minus_mid_db >= 0 ? "+" : ""}${r.onset.head_minus_mid_db.toFixed(1)} dB` : "—";
+            const onsetTxt = r.onset ? `${r.onset.head_minus_mid_db >= 0 ? "+" : ""}${Number(r.onset.head_minus_mid_db).toFixed(1)} dB` : "—";
             let fadeBadge = "—";
             if (r.fade && r.fade.fade_sec != null) {
               const cls = r.fade.sharp ? "red" : r.fade.fade_sec < 0.2 ? "yellow" : "green";
               const lbl = r.fade.sharp ? "急收" : r.fade.fade_sec < 0.2 ? "偏急" : "慢慢放";
-              fadeBadge = `<span class="pill ${cls}">${r.fade.fade_sec.toFixed(2)}s ${lbl}</span>`;
+              fadeBadge = `<span class="pill ${cls}">${esc(Number(r.fade.fade_sec).toFixed(2))}s ${lbl}</span>`;
             } else if (r.fade && r.fade.note) {
-              fadeBadge = `<span class="hint">${r.fade.note}</span>`;
+              fadeBadge = `<span class="hint">${esc(r.fade.note)}</span>`;
             }
-            const breaksTxt = r.breaks ? `${r.breaks.count} 斷` : "—";
-            const dipTxt = r.legato_detail ? ` (低谷 ${r.legato_detail.dip_depth_db}dB)` : "";
-            const legatoTxt = r.legato_score != null ? `<br>線條 <strong>${Math.round(r.legato_score)}</strong>${dipTxt}` : "";
+            const breaksTxt = r.breaks ? `${esc(r.breaks.count)} 斷` : "—";
+            const dipTxt = r.legato_detail ? ` (低谷 ${esc(r.legato_detail.dip_depth_db)}dB)` : "";
+            const legatoTxt = r.legato_score != null ? `<br>線條 <strong>${esc(Math.round(r.legato_score))}</strong>${dipTxt}` : "";
             const rc = r.reference_comparison;
             const lc = r.live_comparison;
             const cmpLines = [];
             if (rc && rc.ref_legato_score != null) {
               const d = rc.you_minus_mv_legato;
-              const fadeMv = rc.ref_fade_sec != null ? ` · 淡出 ${rc.ref_fade_sec.toFixed(2)}s` : "";
-              cmpLines.push(`MV 線條 ${Math.round(rc.ref_legato_score)} (${d >= 0 ? "+" : ""}${Math.round(d)})${fadeMv}`);
+              const fadeMv = rc.ref_fade_sec != null ? ` · 淡出 ${Number(rc.ref_fade_sec).toFixed(2)}s` : "";
+              cmpLines.push(esc(`MV 線條 ${Math.round(rc.ref_legato_score)} (${d >= 0 ? "+" : ""}${Math.round(d)})${fadeMv}`));
             }
             if (lc && lc.legato_score != null) {
               const d = lc.you_minus_track_legato;
-              const fadeLv = lc.fade_sec != null ? ` · 淡出 ${lc.fade_sec.toFixed(2)}s` : "";
-              cmpLines.push(`Live 線條 ${Math.round(lc.legato_score)} (${d >= 0 ? "+" : ""}${Math.round(d)})${fadeLv}`);
+              const fadeLv = lc.fade_sec != null ? ` · 淡出 ${Number(lc.fade_sec).toFixed(2)}s` : "";
+              cmpLines.push(esc(`Live 線條 ${Math.round(lc.legato_score)} (${d >= 0 ? "+" : ""}${Math.round(d)})${fadeLv}`));
             }
             const refTxt = cmpLines.length ? cmpLines.join("<br>") : "—";
-            const pins = (r.lesson_pins || []).map((p) => `<div class="hint">📌 ${p}</div>`).join("");
-            const skipped = r.judge !== "ok" ? `<div class="hint">${r.acoustic}</div>` : "";
+            const pins = (r.lesson_pins || []).map((p) => `<div class="hint">📌 ${esc(p)}</div>`).join("");
+            const skipped = r.judge !== "ok" ? `<div class="hint">${esc(r.acoustic)}</div>` : "";
             return `<tr>
-              <td class="mono">${r.i}</td>
-              <td>${r.section}</td>
-              <td><strong>${r.lyric}</strong>${pins}${skipped}</td>
-              <td class="mono">${r.mv_start.toFixed(1)}–${r.mv_end.toFixed(1)}s<br><span class="hint">你 ${r.his_start.toFixed(1)}–${r.his_end.toFixed(1)}s</span></td>
-              <td class="mono">${onsetTxt}</td>
+              <td class="mono">${esc(r.i)}</td>
+              <td>${esc(r.section)}</td>
+              <td><strong>${esc(r.lyric)}</strong>${pins}${skipped}</td>
+              <td class="mono">${esc(Number(r.mv_start).toFixed(1))}–${esc(Number(r.mv_end).toFixed(1))}s<br><span class="hint">你 ${esc(Number(r.his_start).toFixed(1))}–${esc(Number(r.his_end).toFixed(1))}s</span></td>
+              <td class="mono">${esc(onsetTxt)}</td>
               <td>${fadeBadge}</td>
               <td class="mono">${breaksTxt}${legatoTxt}</td>
               <td class="mono">${refTxt}</td>
-              <td><button type="button" class="btn-sm" onclick="window.loopSentence(${r.his_start}, ${r.his_end})">🔁 Loop</button></td>
+              <td><button type="button" class="btn-sm js-loop-btn" data-loop-start="${esc(r.his_start)}" data-loop-end="${esc(r.his_end)}">🔁 Loop</button></td>
             </tr>`;
           })
           .join("")}
@@ -754,9 +1015,9 @@ async function loadDashboard() {
         .map(
           (r) => `
       <div class="bar-row">
-        <div><strong>${r.zh}</strong><div class="hint mono">${r.tag}</div></div>
+        <div><strong>${esc(r.zh)}</strong><div class="hint mono">${esc(r.tag)}</div></div>
         <div class="bar-track"><div class="bar-fill" style="width:${(r.count / maxC) * 100}%"></div></div>
-        <div class="mono">${r.count} 次</div>
+        <div class="mono">${esc(r.count)} 次</div>
       </div>`,
         )
         .join("")
@@ -769,9 +1030,9 @@ async function loadDashboard() {
         .map(
           (z) => `
       <div class="bar-row">
-        <div class="mono"><strong>${z.note}</strong></div>
+        <div class="mono"><strong>${esc(z.note)}</strong></div>
         <div class="bar-track"><div class="bar-fill trigger" style="width:${(z.off_pitch_frames / maxZ) * 100}%"></div></div>
-        <div class="mono">${z.off_pitch_frames} 幀</div>
+        <div class="mono">${esc(z.off_pitch_frames)} 幀</div>
       </div>`,
         )
         .join("")
@@ -785,15 +1046,15 @@ async function loadDashboard() {
           ${trends
             .map(
               (t) => `<tr>
-            <td class="mono">${t.date || "—"}</td>
-            <td>${t.song_title}${t.sample_data ? " <span class='pill yellow'>樣本</span>" : ""}</td>
-            <td>${t.section}</td>
-            <td class="mono">${t.take_id}</td>
-            <td class="mono">${t.effort_rpe != null ? t.effort_rpe : "—"}</td>
+            <td class="mono">${esc(t.date || "—")}</td>
+            <td>${esc(t.song_title)}${t.sample_data ? " <span class='pill yellow'>樣本</span>" : ""}</td>
+            <td>${esc(t.section)}</td>
+            <td class="mono">${esc(t.take_id)}</td>
+            <td class="mono">${t.effort_rpe != null ? esc(t.effort_rpe) : "—"}</td>
             <td>${t.passed === true ? "✓" : t.passed === false ? "✗" : "—"}</td>
-            <td class="mono">${t.pitch_in_tune_pct != null ? t.pitch_in_tune_pct.toFixed(1) + "%" : "—"}</td>
-            <td class="mono">${t.mean_abs_cents_error != null ? t.mean_abs_cents_error.toFixed(1) + "¢" : "—"}</td>
-            <td class="mono">${t.dynamic_range_db != null ? t.dynamic_range_db.toFixed(1) + " dB" : "—"}</td>
+            <td class="mono">${t.pitch_in_tune_pct != null ? esc(Number(t.pitch_in_tune_pct).toFixed(1) + "%") : "—"}</td>
+            <td class="mono">${t.mean_abs_cents_error != null ? esc(Number(t.mean_abs_cents_error).toFixed(1) + "¢") : "—"}</td>
+            <td class="mono">${t.dynamic_range_db != null ? esc(Number(t.dynamic_range_db).toFixed(1) + " dB") : "—"}</td>
           </tr>`,
             )
             .join("")}
@@ -822,7 +1083,7 @@ function renderTagPicker() {
 }
 
 document.getElementById("btn-use-playhead").addEventListener("click", () => {
-  const sec = state.activeTrack === "take" ? el.audio.currentTime : el.audio.currentTime + currentOffsetSec();
+  const sec = toSingerTime(el.audio.currentTime || 0);
   document.getElementById("input-sec").value = Math.max(0, sec || 0).toFixed(1);
 });
 
@@ -846,32 +1107,49 @@ el.quickForm.addEventListener("submit", async (ev) => {
   if (milestone) body.milestone = milestone;
 
   const note = document.getElementById("input-note").value.trim();
+  const lyric = document.getElementById("input-lyric").value.trim();
+  const fix = document.getElementById("input-fix").value.trim();
+  const hasMarkerText = Boolean(note || lyric || fix);
+
+  if (hasMarkerText && state.selectedTags.size === 0) {
+    el.logFeedback.textContent = "新增時間軸標記時，請至少選一個弱點標籤（以免筆記被忽略）。";
+    return;
+  }
   if (state.selectedTags.size > 0) {
     body.marker = {
       sec: Number(document.getElementById("input-sec").value || 0),
-      lyric: document.getElementById("input-lyric").value.trim() || null,
+      lyric: lyric || null,
       tags: Array.from(state.selectedTags),
       note: note || "UI 快速標記",
-      fix: document.getElementById("input-fix").value.trim() || null,
+      fix: fix || null,
     };
   }
 
-  el.logFeedback.textContent = "儲存中...";
-  const res = await fetch(`/api/song/${encodeURIComponent(doc.song.id)}/update`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const out = await res.json();
-  if (!res.ok) {
-    el.logFeedback.textContent = `失敗：${out.error || "unknown error"}`;
+  if (Object.keys(body).length <= 2) {
+    el.logFeedback.textContent = "未填任何更改項目。";
     return;
   }
-  state.payload = out.payload;
-  state.selectedTags.clear();
-  el.quickForm.reset();
-  el.logFeedback.textContent = "已儲存至本地 JSON ✓";
-  await renderAll();
+
+  el.logFeedback.textContent = "儲存中...";
+  try {
+    const res = await fetch(`/api/song/${encodeURIComponent(doc.song.id)}/update`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const out = await res.json();
+    if (!res.ok) {
+      el.logFeedback.textContent = `失敗：${out.error || "unknown error"}`;
+      return;
+    }
+    state.payload = out.payload;
+    state.selectedTags.clear();
+    el.quickForm.reset();
+    el.logFeedback.textContent = "已儲存至本地 JSON ✓";
+    await renderAll();
+  } catch (err) {
+    el.logFeedback.textContent = `儲存失敗：${err}`;
+  }
 });
 
 /* ---- MILESTONE A/B & TAKE SWITCH ---- */
@@ -886,8 +1164,11 @@ function jumpToMilestone(key) {
   if (!targetFile) return;
   const idx = sec.takes.findIndex((t) => t.audio_file === targetFile);
   if (idx >= 0) {
+    const wasPlaying = !el.audio.paused;
+    const singerNow = toSingerTime(el.audio.currentTime || 0);
     state.takeIndex = idx;
-    renderAll();
+    state.activeTrack = "take";
+    renderAll({ preservePlay: wasPlaying, targetSingerSec: singerNow });
   }
 }
 
@@ -895,7 +1176,7 @@ el.btnBaseline.addEventListener("click", () => jumpToMilestone("baseline"));
 el.btnBest.addEventListener("click", () => jumpToMilestone("current_best"));
 
 /* ---- RENDER ORCHESTRATION ---- */
-async function renderAll() {
+async function renderAll(opts = {}) {
   if (!state.payload) return;
   renderBrief();
   renderMap();
@@ -908,8 +1189,13 @@ async function renderAll() {
   const take = currentTake();
   const extra = currentTakeExtra();
   const metrics = take && take.acoustic_metrics;
-  state.curves = metrics && metrics.curve_data_uri ? await fetchJson(`../data/${metrics.curve_data_uri}`) : null;
-  state.refCurves = extra && extra.ref_curves_uri ? await fetchJson(`../data/${extra.ref_curves_uri}`) : null;
+  const [curves, refCurves] = await Promise.all([
+    metrics && metrics.curve_data_uri ? fetchJson(`/api/curves?uri=${encodeURIComponent(metrics.curve_data_uri)}`) : null,
+    extra && extra.ref_curves_uri ? fetchJson(`/api/curves?uri=${encodeURIComponent(extra.ref_curves_uri)}`) : null,
+  ]);
+  state.curves = curves;
+  state.refCurves = refCurves;
+  curveCacheValid = false;
 
   el.caption.textContent = state.curves
     ? state.curves.sample_data
@@ -917,7 +1203,8 @@ async function renderAll() {
       : "真實聲學曲線。點擊圖表可直接跳轉播放；上方可切換個人錄音與原唱同步聽。"
     : "個人錄音未入庫時，唔會捏造音高／響度數字。";
 
-  loadActiveAudio(false);
+  const targetTrackTime = opts.targetSingerSec != null ? toTrackTime(opts.targetSingerSec) : null;
+  loadActiveAudio(Boolean(opts.preservePlay), targetTrackTime);
   drawCurves();
   renderSentencesTab();
 }
@@ -925,15 +1212,15 @@ async function renderAll() {
 async function loadSong(songId) {
   const payload = await fetchJson(`/api/song/${encodeURIComponent(songId)}`);
   if (!payload) return;
+  el.audio.pause();
   state.payload = payload;
   const secs = payload.document.sections || [];
   // Prefer the first section that already has a take
   const withTake = secs.find((s) => (s.takes || []).length > 0) || secs[0];
   state.sectionId = withTake ? withTake.id : null;
   state.takeIndex = withTake && withTake.takes.length ? withTake.takes.length - 1 : 0;
-  state.loopA = null;
-  state.loopB = null;
-  state.loopEnabled = false;
+  state.activeTrack = "take";
+  clearLoopState();
   await renderAll();
 }
 

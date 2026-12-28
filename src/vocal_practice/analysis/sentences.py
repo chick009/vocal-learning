@@ -15,7 +15,7 @@ from vocal_practice.analysis.alignment import (
 from vocal_practice.analysis.captions import CaptionCue, parse_webvtt
 from vocal_practice.analysis.coach import rank_drill_sentences
 from vocal_practice.analysis.loudness import frame_rms_db
-from vocal_practice.analysis.pitch import PitchTrack, track_pitch, yin_f0_hz
+from vocal_practice.analysis.pitch import PitchTrack, yin_f0_hz
 from vocal_practice.analysis.reference import ReferenceComparison, compare_against_reference
 from vocal_practice.analysis.sentence_metrics import (
     LONG_CUE_SEC,
@@ -146,7 +146,7 @@ def load_sentence_profile(path: Path) -> SentenceProfile:
         ),
         lesson_notes=LessonNotes(
             notes=(notes[0], notes[1], notes[2]),
-            dance_pin_substring=str(raw.get("dance_pin_substring") or "跳舞"),
+            dance_pin_substring=str(raw["dance_pin_substring"]) if "dance_pin_substring" in raw else "",
         ),
         pitch_policy=dict(raw.get("pitch_policy") or {}),
         lyric_timing_source=str(raw.get("lyric_timing_source") or ""),
@@ -276,7 +276,7 @@ def _pin_lessons(lyric: str, index: int, notes: LessonNotes) -> list[str]:
     pins: list[str] = []
     if index == 1:
         pins.append(notes.first_word)
-    if notes.dance_pin_substring in lyric:
+    if notes.dance_pin_substring and notes.dance_pin_substring in lyric:
         pins.append(notes.endings)
     return pins
 
@@ -514,28 +514,38 @@ def render_markdown(
     lesson_notes: LessonNotes,
     rows: list[SentenceRow],
     extra_caveats: list[str] | None = None,
+    pitch_policy_reason: str | None = None,
 ) -> str:
     lines: list[str] = []
     heading = f"# {title}逐句報告"
     if take_label:
         heading += f"（{take_label}）"
     lines.append(heading + "\n")
+    lag = alignment.his_vs_mv_sec
+    lag_desc = (
+        f"你嘅時間軸比 MV 遲 {lag:.2f} 秒。"
+        if lag > 0
+        else f"你嘅時間軸比 MV 早 {abs(lag):.2f} 秒。"
+        if lag < 0
+        else "你嘅時間軸同 MV 同步（0.00 秒）。"
+    )
     lines.append(
-        "歌詞時間來自官方動態歌詞 MV 嘅繁中字幕。段落係按歌詞結構推斷。"
-        f"你嘅時間軸比 MV 遲 {alignment.his_vs_mv_sec:.2f} 秒。"
+        "歌詞時間來自官方動態歌詞 MV 嘅字幕。段落係按歌詞結構推斷。"
+        f"{lag_desc}"
         "段內秒由該段開頭 0.0 秒計。\n"
     )
-    lines.append(
-        "呢份只寫每句嘅時間、句頭輕重、尾音同句中斷。"
-        "逐句音高中位多數偏負，但同之前全曲折叠後中位接近 0 唔一致，key 亦未定，所以唔列入逐句結論。\n"
-    )
+    if pitch_policy_reason and not any(tok in pitch_policy_reason for tok in PITCH_VERDICT_FORBIDDEN):
+        pitch_note = f"呢份只寫每句嘅時間、句頭輕重、尾音同句中斷。{pitch_policy_reason}（唔列入逐句結論）。\n"
+    else:
+        pitch_note = "呢份只寫每句嘅時間、句頭輕重、尾音同句中斷。未確認原唱移調前，音高統計唔列入逐句結論。\n"
+    lines.append(pitch_note)
     if alignment.pause_note:
         lines.append(f"{alignment.pause_note}\n")
     lines.append(f"{scheme.note}\n")
     for caveat in extra_caveats or []:
         lines.append(f"- {caveat}\n")
 
-    lines.append("\n## 心得（2026-11-28）\n")
+    lines.append("\n## 課堂心得\n")
     for index, note in enumerate(lesson_notes.notes, start=1):
         lines.append(f"{index}. {note}\n")
 
@@ -564,8 +574,9 @@ def render_markdown(
 def _envelope_from_audio(path: Path, *, sample_rate: int = 22050) -> tuple[np.ndarray, int, np.ndarray, np.ndarray, PitchTrack]:
     wav = load_audio(path, sample_rate=sample_rate, cache_dir=LOCAL_CACHE_DIR)
     hop = 256
-    track = yin_f0_hz(wav.samples, wav.sample_rate, frame_length=1024 if wav.sample_rate <= 24000 else 2048, hop_length=hop)
-    times, rms = frame_rms_db(wav.samples, wav.sample_rate, hop_length=hop, frame_length=1024 if wav.sample_rate <= 24000 else 2048)
+    frame_len = 1024 if wav.sample_rate <= 24000 else 2048
+    track = yin_f0_hz(wav.samples, wav.sample_rate, frame_length=frame_len, hop_length=hop)
+    times, rms = frame_rms_db(wav.samples, wav.sample_rate, hop_length=hop, frame_length=frame_len)
     return wav.samples, wav.sample_rate, times, rms, track
 
 
@@ -604,6 +615,25 @@ def _build_track_envelope(
     return env, wav.samples, wav.sample_rate
 
 
+def _mv_envelope_from_comparison(ref_comparison: ReferenceComparison) -> TrackEnvelope | None:
+    if (
+        ref_comparison.ref_times_sec is None
+        or ref_comparison.ref_rms_db is None
+        or ref_comparison.ref_voiced is None
+    ):
+        return None
+    return TrackEnvelope(
+        label="mv",
+        path=ref_comparison.reference_path,
+        stem_method=ref_comparison.stem_method,
+        times_sec=ref_comparison.ref_times_sec,
+        rms_db=ref_comparison.ref_rms_db,
+        voiced=ref_comparison.ref_voiced,
+        section_offsets_vs_mv={},
+        global_offset_vs_mv=0.0,
+    )
+
+
 def run_sentence_analysis(
     *,
     vtt_path: Path,
@@ -618,6 +648,7 @@ def run_sentence_analysis(
     auto_pause: bool = False,
     enable_demucs: bool = False,
     transpose_semitones: float | None = None,
+    precomputed_runtime: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     cues = parse_webvtt(vtt_path, skip_lyric_prefixes=profile.skip_lyric_prefixes)
     times = rms = voiced = None
@@ -632,15 +663,25 @@ def run_sentence_analysis(
     live_alignment_info: dict[str, Any] | None = None
 
     if audio_path is not None:
-        his_samples, his_sr, times, rms, pitch = _envelope_from_audio(audio_path)
-        n = min(len(times), len(pitch.voiced))
-        times = times[:n]
-        rms = rms[:n]
-        voiced = np.asarray(pitch.voiced[:n], dtype=bool)
+        if precomputed_runtime and precomputed_runtime.get("pitch_track") is not None:
+            his_samples = precomputed_runtime["samples"]
+            his_sr = int(precomputed_runtime["sample_rate"])
+            times = precomputed_runtime["times_sec"]
+            rms = precomputed_runtime["rms_db"]
+            voiced = np.asarray(precomputed_runtime["voiced"], dtype=bool)
+            pitch = precomputed_runtime["pitch_track"]
+            ref_comparison = precomputed_runtime.get("ref_comparison")
+        else:
+            his_samples, his_sr, times, rms, pitch = _envelope_from_audio(audio_path)
+            n = min(len(times), len(pitch.voiced))
+            times = times[:n]
+            rms = rms[:n]
+            voiced = np.asarray(pitch.voiced[:n], dtype=bool)
 
         mv_samples_raw = None
         mv_sr_raw = None
-        if ref_audio_path is not None:
+        need_mv_raw = ref_audio_path is not None and (auto_align or live_audio_path is not None)
+        if need_mv_raw and ref_audio_path is not None:
             ref_raw = load_audio(ref_audio_path, sample_rate=his_sr, cache_dir=LOCAL_CACHE_DIR)
             mv_samples_raw = ref_raw.samples
             mv_sr_raw = ref_raw.sample_rate
@@ -670,26 +711,29 @@ def run_sentence_analysis(
             raise ValueError("Alignment offset is required unless --auto-align and --ref-audio are provided.")
 
         if ref_audio_path is not None:
-            ref_comparison = compare_against_reference(
-                his_samples=his_samples,
-                his_sr=his_sr,
-                his_track=pitch,
-                his_rms_db=rms,
-                ref_audio_path=ref_audio_path,
-                offset_sec=alignment.his_vs_mv_sec,
-                enable_demucs=enable_demucs,
-                prefer_crepe=False,
-                transpose_semitones=transpose_semitones,
-                cache_dir=LOCAL_CACHE_DIR,
-                stems_dir=STEMS_DIR,
-            )
-            mv_envelope, _, _ = _build_track_envelope(
-                ref_audio_path,
-                label="mv",
-                enable_demucs=enable_demucs,
-                section_offsets_vs_mv={},
-                global_offset_vs_mv=0.0,
-            )
+            if ref_comparison is None:
+                ref_comparison = compare_against_reference(
+                    his_samples=his_samples,
+                    his_sr=his_sr,
+                    his_track=pitch,
+                    his_rms_db=rms,
+                    ref_audio_path=ref_audio_path,
+                    offset_sec=alignment.his_vs_mv_sec,
+                    enable_demucs=enable_demucs,
+                    prefer_crepe=False,
+                    transpose_semitones=transpose_semitones,
+                    cache_dir=LOCAL_CACHE_DIR,
+                    stems_dir=STEMS_DIR,
+                )
+            mv_envelope = _mv_envelope_from_comparison(ref_comparison)
+            if mv_envelope is None:
+                mv_envelope, _, _ = _build_track_envelope(
+                    ref_audio_path,
+                    label="mv",
+                    enable_demucs=enable_demucs,
+                    section_offsets_vs_mv={},
+                    global_offset_vs_mv=0.0,
+                )
 
         if live_audio_path is not None:
             live_raw = load_audio(live_audio_path, sample_rate=his_sr, cache_dir=LOCAL_CACHE_DIR)
@@ -701,18 +745,20 @@ def run_sentence_analysis(
                     mv_sr_raw,
                     profile.section_scheme.starts_mv,
                 )
+                global_live_off = live_global.his_vs_ref_sec
             else:
-                # Align Live against singer timeline, then subtract singer's MV offset
+                # Align Live against singer timeline, then add singer's MV offset
                 live_vs_his = estimate_offset_sec(live_raw.samples, live_raw.sample_rate, his_samples, his_sr)
                 live_vs_mv_val = round(live_vs_his.his_vs_ref_sec + alignment.his_vs_mv_sec, 3)
                 live_global = live_vs_his
                 live_sec_offsets = {k: live_vs_mv_val for k in profile.section_scheme.starts_mv}
+                global_live_off = live_vs_mv_val
             live_envelope, _, _ = _build_track_envelope(
                 live_audio_path,
                 label="live",
                 enable_demucs=enable_demucs,
                 section_offsets_vs_mv=live_sec_offsets,
-                global_offset_vs_mv=live_global.his_vs_ref_sec if mv_samples_raw is not None else list(live_sec_offsets.values())[0],
+                global_offset_vs_mv=global_live_off,
             )
             live_alignment_info = {
                 "live_path": str(live_audio_path),
@@ -769,6 +815,7 @@ def run_sentence_analysis(
         else None,
     }
 
+    pitch_policy_reason = str((profile.pitch_policy or {}).get("reason") or "") or None
     report = {
         "song": profile.title,
         "song_id": profile.song_id,
@@ -794,7 +841,7 @@ def run_sentence_analysis(
         "pitch_policy": profile.pitch_policy,
         "rows": row_dicts,
         "caveats": [
-            PITCH_VERDICT_OMITTED,
+            pitch_policy_reason or PITCH_VERDICT_OMITTED,
             "尾音急收門檻 fade_sec < 0.12s；以逐句淡出秒數為準。",
             alignment.pause_note or "停唱窗係 skip，唔係第二個 lag。",
         ],
@@ -819,5 +866,6 @@ def run_sentence_analysis(
         lesson_notes=profile.lesson_notes,
         rows=rows,
         extra_caveats=extra_caveats,
+        pitch_policy_reason=pitch_policy_reason,
     )
     return report

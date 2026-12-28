@@ -7,7 +7,7 @@ from pathlib import Path
 
 SONG_OR_SECTION = r"[a-z0-9]+(?:-[a-z0-9]+)*"
 TAKE_ID = r"t\d{2,}"
-EXTENSIONS = frozenset({"wav", "flac", "aiff", "aif", "m4a", "mp3", "ogg", "caf"})
+EXTENSIONS = frozenset({"wav", "flac", "aiff", "aif", "m4a", "mp3", "ogg", "caf", "aac", "mp4"})
 FILENAME_RE = re.compile(
     rf"^(?P<song_id>{SONG_OR_SECTION})_(?P<section>{SONG_OR_SECTION})_"
     rf"(?P<date>\d{{8}})_(?P<take_id>{TAKE_ID})\.(?P<ext>[a-z0-9]+)$"

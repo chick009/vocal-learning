@@ -1,7 +1,23 @@
+import os
 from pathlib import Path
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
-REPO_ROOT = PACKAGE_ROOT.parents[1]
+
+
+def _resolve_repo_root() -> Path:
+    env_home = os.environ.get("VOCAL_PRACTICE_HOME")
+    if env_home:
+        return Path(env_home).expanduser().resolve()
+    candidate = PACKAGE_ROOT.parents[1]
+    if (candidate / "schemas").is_dir():
+        return candidate
+    cwd = Path.cwd().resolve()
+    if (cwd / "schemas").is_dir():
+        return cwd
+    return candidate
+
+
+REPO_ROOT = _resolve_repo_root()
 SCHEMAS_DIR = REPO_ROOT / "schemas"
 TAXONOMY_PATH = REPO_ROOT / "taxonomy" / "weakness_tags.json"
 SONG_SCHEMA_PATH = SCHEMAS_DIR / "song.schema.json"

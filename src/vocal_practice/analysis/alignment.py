@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from scipy.ndimage import gaussian_filter1d
 from scipy.signal import correlate
 
@@ -32,20 +33,31 @@ def _envelope_features(
     if x.size < frame_len:
         return np.zeros(1, dtype=np.float64), np.zeros(1, dtype=np.float64)
 
-    n_frames = 1 + (x.size - frame_len) // hop
-    # Vectorized strided framing
-    idx = np.arange(frame_len)[None, :] + np.arange(n_frames)[:, None] * hop
-    frames = x[idx] * np.hanning(frame_len)[None, :]
-
-    # Multi-band spectral flux (focusing on accompaniment + vocal groove: 100 Hz - 4 kHz)
-    spec = np.abs(np.fft.rfft(frames, axis=1))
+    frames_view = sliding_window_view(x, frame_len)[::hop]
+    n_frames = len(frames_view)
+    win = np.hanning(frame_len)
     freqs = np.fft.rfftfreq(frame_len, d=1.0 / sample_rate)
     band = (freqs >= 80.0) & (freqs <= 4500.0)
-    log_mag = np.log1p(10.0 * spec[:, band])
-    flux = np.sum(np.maximum(np.diff(log_mag, axis=0, prepend=log_mag[:1]), 0.0), axis=1)
-    flux = gaussian_filter1d(flux, sigma=1.5)
+    n_bins = int(np.sum(band))
 
-    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    # Process in chunks to bound peak RAM on full-length songs
+    chunk_size = 512
+    flux = np.zeros(n_frames, dtype=np.float64)
+    rms = np.zeros(n_frames, dtype=np.float64)
+    prev_log_mag: np.ndarray | None = None
+    for start in range(0, n_frames, chunk_size):
+        end = min(n_frames, start + chunk_size)
+        chunk = frames_view[start:end] * win[None, :]
+        spec = np.abs(np.fft.rfft(chunk, axis=1))[:, band]
+        log_mag = np.log1p(10.0 * spec)
+        if n_bins > 0:
+            first_ref = log_mag[:1] if prev_log_mag is None else prev_log_mag
+            diff = np.diff(log_mag, axis=0, prepend=first_ref)
+            flux[start:end] = np.sum(np.maximum(diff, 0.0), axis=1)
+            prev_log_mag = log_mag[-1:]
+        rms[start:end] = np.sqrt(np.mean(chunk * chunk, axis=1) + 1e-12)
+
+    flux = gaussian_filter1d(flux, sigma=1.5)
     log_rms = np.log(rms + 1e-6)
     log_rms = gaussian_filter1d(log_rms, sigma=2.0)
     return flux, log_rms

@@ -3,10 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from scipy.ndimage import median_filter
 from scipy.signal import fftconvolve
 
-from vocal_practice.analysis.optional_backends import crepe_mod
+from vocal_practice.analysis.optional_backends import get_crepe
 
 A4_HZ = 440.0
 FMIN_HZ = 80.0
@@ -61,9 +62,7 @@ def _frame_signal(samples: np.ndarray, frame_length: int, hop_length: int) -> np
     if len(samples) < frame_length:
         pad = np.zeros(frame_length - len(samples), dtype=samples.dtype)
         samples = np.concatenate([samples, pad])
-    n_frames = 1 + (len(samples) - frame_length) // hop_length
-    indexer = np.arange(frame_length)[None, :] + np.arange(n_frames)[:, None] * hop_length
-    return samples[indexer]
+    return sliding_window_view(samples, frame_length)[::hop_length]
 
 
 def _yin_difference(frame: np.ndarray, tau_max: int) -> np.ndarray:
@@ -138,11 +137,12 @@ def yin_f0_hz(
     rms = np.sqrt(np.mean(frames * frames, axis=1))
     rms_gate = max(1e-4, float(np.percentile(rms, 20)) * 0.25)
 
-    for i, frame in enumerate(frames):
+    for i in range(len(frames)):
         if rms[i] < rms_gate:
             continue
-        windowed = frame * np.hanning(len(frame))
-        diff = _yin_difference(windowed, tau_max)
+        # Classic YIN computes the squared difference directly on unwindowed frames
+        # (tapering with a Hann window artificially inflates d(tau) at longer periods).
+        diff = _yin_difference(frames[i], tau_max)
         cmnd = _cmnd(diff)
         tau = _pick_tau(cmnd, tau_min, tau_max, threshold)
         if tau is None:
@@ -156,7 +156,6 @@ def yin_f0_hz(
             voiced[i] = True
 
     if voiced.sum() >= 5:
-        cleaned = f0.copy()
         med = median_filter(np.where(voiced, f0, np.nanmedian(f0[voiced])), size=5)
         octave = np.abs(np.log2(np.where(voiced, f0, np.nan) / med))
         drop = voiced & np.isfinite(octave) & (octave > 0.6)
@@ -178,6 +177,7 @@ def yin_f0_hz(
 
 
 def try_crepe_track(samples: np.ndarray, sample_rate: int) -> PitchTrack | None:
+    crepe_mod = get_crepe()
     if crepe_mod is None:
         return None
     try:
@@ -206,9 +206,16 @@ def try_crepe_track(samples: np.ndarray, sample_rate: int) -> PitchTrack | None:
     )
 
 
-def track_pitch(samples: np.ndarray, sample_rate: int, prefer_crepe: bool = True) -> PitchTrack:
+def track_pitch(
+    samples: np.ndarray,
+    sample_rate: int,
+    prefer_crepe: bool = True,
+    *,
+    hop_length: int = 256,
+    frame_length: int = 2048,
+) -> PitchTrack:
     if prefer_crepe:
         crepe_track = try_crepe_track(samples, sample_rate)
         if crepe_track is not None:
             return crepe_track
-    return yin_f0_hz(samples, sample_rate)
+    return yin_f0_hz(samples, sample_rate, frame_length=frame_length, hop_length=hop_length)

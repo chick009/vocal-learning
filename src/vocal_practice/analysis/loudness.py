@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
-
-from vocal_practice.audio_checks import rms_dbfs
+from numpy.lib.stride_tricks import sliding_window_view
 
 
 def frame_rms_db(
@@ -12,17 +11,20 @@ def frame_rms_db(
     frame_length: int = 2048,
     floor_db: float = -80.0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    if len(samples) < frame_length:
-        pad = np.zeros(frame_length - len(samples), dtype=samples.dtype)
-        samples = np.concatenate([samples, pad])
-    n_frames = 1 + (len(samples) - frame_length) // hop_length
+    x = np.asarray(samples, dtype=np.float64)
+    if len(x) < frame_length:
+        pad = np.zeros(frame_length - len(x), dtype=np.float64)
+        x = np.concatenate([x, pad])
+    frames = sliding_window_view(x, frame_length)[::hop_length]
+    n_frames = len(frames)
     times = (np.arange(n_frames) * hop_length + frame_length / 2) / sample_rate
-    values = np.full(n_frames, floor_db, dtype=np.float64)
     window = np.hanning(frame_length)
-    for i in range(n_frames):
-        start = i * hop_length
-        frame = samples[start : start + frame_length] * window
-        values[i] = rms_dbfs(frame, floor_db=floor_db)
+    w_sq = window * window
+    # Compute mean((frame * window)^2) without materializing full windowed matrix
+    mean_sq = np.mean((frames * frames) * w_sq[None, :], axis=1)
+    with np.errstate(divide="ignore"):
+        db = np.where(mean_sq > 0.0, 10.0 * np.log10(np.maximum(mean_sq, 1e-30)), floor_db)
+    values = np.maximum(db, floor_db)
     return times, values
 
 

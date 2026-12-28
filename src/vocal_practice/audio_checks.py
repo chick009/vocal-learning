@@ -49,8 +49,27 @@ class AudioReport:
         return self.readable and not self.errors
 
 
+def decode_pcm_bytes(raw: bytes, sample_width: int, path: Path) -> tuple[np.ndarray, str]:
+    """Decode signed/unsigned PCM byte stream (8, 16, 24, or 32 bit) into float32 in [-1, 1]."""
+    if sample_width == 2:
+        return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0, "int16"
+    if sample_width == 3:
+        raw_u8 = np.frombuffer(raw, dtype=np.uint8)
+        if raw_u8.size % 3 != 0:
+            raise AudioCheckError(f"Truncated 24-bit PCM data in {path}")
+        triplets = raw_u8.reshape(-1, 3).astype(np.int32)
+        signed = triplets[:, 0] | (triplets[:, 1] << 8) | (triplets[:, 2] << 16)
+        signed = np.where(signed >= 0x800000, signed - 0x1000000, signed)
+        return signed.astype(np.float32) / 8388608.0, "int24"
+    if sample_width == 4:
+        return np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0, "int32"
+    if sample_width == 1:
+        return (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0, "uint8"
+    raise AudioCheckError(f"Unsupported sample width {sample_width} in {path}")
+
+
 def load_wav(path: Path) -> WavAudio:
-    """Load a WAV as float32 mono in [-1, 1] using the stdlib wave module."""
+    """Load a WAV as float32 mono in [-1, 1], supporting 8/16/24/32-bit PCM and IEEE float WAV."""
     try:
         with wave.open(str(path), "rb") as handle:
             channels = handle.getnchannels()
@@ -59,20 +78,52 @@ def load_wav(path: Path) -> WavAudio:
             frames = handle.getnframes()
             raw = handle.readframes(frames)
     except (OSError, wave.Error) as exc:
-        raise AudioCheckError(f"Cannot read WAV {path}: {exc}") from exc
+        # Fallback for IEEE float WAV (format tag 3) via soundfile or scipy.io.wavfile
+        try:
+            import soundfile as sf  # type: ignore[import-not-found]
 
-    if sample_width == 2:
-        data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-        sample_format = "int16"
-    elif sample_width == 4:
-        data = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
-        sample_format = "int32"
-    elif sample_width == 1:
-        data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
-        sample_format = "uint8"
-    else:
-        raise AudioCheckError(f"Unsupported sample width {sample_width} in {path}")
+            arr, sr = sf.read(str(path), dtype="float32", always_2d=True)
+            channels = int(arr.shape[1])
+            mono = arr.mean(axis=1) if channels > 1 else arr[:, 0]
+            return WavAudio(
+                samples=np.asarray(mono, dtype=np.float32),
+                sample_rate=int(sr),
+                channels=channels,
+                sample_format="float32",
+            )
+        except Exception:
+            pass
+        try:
+            from scipy.io import wavfile
 
+            sr, arr = wavfile.read(str(path))
+            if np.issubdtype(arr.dtype, np.floating):
+                data = arr.astype(np.float32)
+                sample_format = str(arr.dtype)
+            elif arr.dtype == np.uint8:
+                data = (arr.astype(np.float32) - 128.0) / 128.0
+                sample_format = "uint8"
+            elif arr.dtype == np.int16:
+                data = arr.astype(np.float32) / 32768.0
+                sample_format = "int16"
+            elif arr.dtype == np.int32:
+                data = arr.astype(np.float32) / 2147483648.0
+                sample_format = "int32"
+            else:
+                raise AudioCheckError(f"Unsupported WAV dtype {arr.dtype} in {path}")
+            channels = int(data.shape[1]) if data.ndim > 1 else 1
+            if data.ndim > 1:
+                data = data.mean(axis=1)
+            return WavAudio(
+                samples=np.asarray(data, dtype=np.float32),
+                sample_rate=int(sr),
+                channels=channels,
+                sample_format=sample_format,
+            )
+        except Exception:
+            raise AudioCheckError(f"Cannot read WAV {path}: {exc}") from exc
+
+    data, sample_format = decode_pcm_bytes(raw, sample_width, path)
     if channels < 1:
         raise AudioCheckError(f"WAV {path} has no channels")
     if channels > 1:
@@ -103,17 +154,23 @@ def check_audio(path: Path) -> AudioReport:
 
     warnings: list[str] = []
     errors: list[str] = []
+    source_sr: int | None = None
+    source_channels: int | None = None
 
     try:
         if suffix == ".wav":
             wav = load_wav(path)
         else:
-            from vocal_practice.audio_io import SUPPORTED_EXTENSIONS, load_audio
+            from vocal_practice.audio_io import SUPPORTED_EXTENSIONS, load_audio, probe_audio_metadata
 
             if suffix not in SUPPORTED_EXTENSIONS:
                 raise AudioCheckError(
                     f"Unsupported audio format {suffix}; supported: {', '.join(sorted(SUPPORTED_EXTENSIONS))}."
                 )
+            probed = probe_audio_metadata(path)
+            if probed is not None:
+                source_sr = probed.sample_rate
+                source_channels = probed.channels
             wav = load_audio(path)
             warnings.append(
                 f"decoded {suffix} via transcoder copy; keep the original file in original_audio_file"
@@ -133,19 +190,21 @@ def check_audio(path: Path) -> AudioReport:
         )
 
     samples = wav.samples
+    reported_sr = source_sr or wav.sample_rate
+    reported_channels = source_channels or wav.channels
     duration = float(len(samples) / wav.sample_rate) if wav.sample_rate else 0.0
     peak = float(np.max(np.abs(samples))) if len(samples) else 0.0
     clipped = int(np.sum(np.abs(samples) >= CLIP_ABS_FLOAT))
     ratio = float(clipped / len(samples)) if len(samples) else 0.0
 
-    if wav.sample_rate < MIN_SAMPLE_RATE:
-        errors.append(f"sample_rate {wav.sample_rate} Hz is below {MIN_SAMPLE_RATE} Hz")
-    elif wav.sample_rate < RECOMMENDED_SAMPLE_RATE:
+    if reported_sr < MIN_SAMPLE_RATE:
+        errors.append(f"sample_rate {reported_sr} Hz is below {MIN_SAMPLE_RATE} Hz")
+    elif reported_sr < RECOMMENDED_SAMPLE_RATE:
         warnings.append(
-            f"sample_rate {wav.sample_rate} Hz is usable but below recommended {RECOMMENDED_SAMPLE_RATE} Hz"
+            f"sample_rate {reported_sr} Hz is usable but below recommended {RECOMMENDED_SAMPLE_RATE} Hz"
         )
-    if wav.channels != 1:
-        warnings.append(f"{wav.channels} channel(s); dry vocal takes should be mono")
+    if reported_channels != 1:
+        warnings.append(f"{reported_channels} channel(s); dry vocal takes should be mono")
     if duration < MIN_DURATION_SEC:
         warnings.append(f"duration {duration:.3f}s is very short for a section take")
     if duration > MAX_SECTION_DURATION_SEC:
@@ -158,8 +217,8 @@ def check_audio(path: Path) -> AudioReport:
     return AudioReport(
         path=str(path),
         readable=True,
-        sample_rate=wav.sample_rate,
-        channels=wav.channels,
+        sample_rate=reported_sr,
+        channels=reported_channels,
         duration_sec=duration,
         sample_format=wav.sample_format,
         peak_abs=peak,

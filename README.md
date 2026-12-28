@@ -1,8 +1,8 @@
 # 個人聲樂練習與進度追蹤系統
 
-對話優先數據底座（Grok Bot）＋ 聲學分析增強層 ＋ 互動式練唱 UI 嘅第一階段落地，外加一條證明後續階段接得上嘅垂直切片。
+對話優先數據底座（Grok Bot）＋ 聲學分析增強層 ＋ 互動式練唱 Studio UI ＋ Agent 閉環。
 
-呢個倉庫跟 [產品提案](docs/proposal.md) 嘅 Phase 1 必守原則嚟做：UI-Ready JSON contract、受控弱點標籤、錄音衛生、檔名同段落相對時間基準。Phase 2／3 只做骨架，唔假裝已經完成路線圖。
+呢個倉庫嚴格遵守 [產品提案](docs/proposal.md) 嘅核心原則：UI-Ready JSON contract、受控弱點標籤、錄音衛生、檔名同段落相對時間基準，以及「計唔到就填 `null`，絕不捏造數字」。
 
 ## 點樣對應路線圖
 
@@ -27,7 +27,7 @@ pytest
 
 ```bash
 python3 -m vocal_practice filename validate zai-ye-li-tiao-wu_chorus_20261128_t01.m4a
-vocalctl filename normalize --song-id "在夜里跳舞" --section chorus --date 2026-11-28 --take-id t01 --ext m4a
+vocalctl filename normalize --song-id "Zai Ye Li Tiao Wu" --section chorus --date 2026-11-28 --take-id t01 --ext m4a
 vocalctl song validate
 vocalctl empty-metrics
 vocalctl stack
@@ -115,14 +115,12 @@ python3 -m vocal_practice ui --port 8765
 - 單依純《在夜里跳舞》用 2026-11-28 課堂筆記原文。未附真實錄音，所以 `acoustic_metrics` 全部 null（`no_audio_attached`）。公開 BPM／調性只作歌曲 metadata，唔係 take 成績。逐句分析用另一套**歌詞結構推斷**分段（主歌1／副歌1／主歌2／副歌2／副歌3），同呢份樣本 JSON 嘅粗分段並存。
 - `fixture-a4-drift` 係合成 A4 長音，刻意下行約 50 cents，方便驗證管線。UI 會標「樣本」。
 
-## 尚未完成（刻意留空）
+## 尚未完成（後續擴展方向）
 
-- MV／Live 人聲分離同 DTW／cross-correlation 自動對齊（逐句分析只用常數偏移，唔做動態對齊）
-- 以伴奏 beat grid 計搶／拖拍（而家只有段落 0.0 起嘅等間隔拍點估計，無 BPM 就 null）
-- HNR／Jitter／Shimmer／spectral tilt 完整發聲質感模組（需 Praat）
-- 跨歌曲弱點畫像、RPE × 音準三軸趨勢
-- 三軌同步播放器、波形點擊跳轉、Baseline vs Best A/B
-- Grok Bot 線上對話接線（本倉庫只提供 system prompt 同 JSON contract）
+- 以伴奏真實 beat grid 計搶／拖拍（而家係以段落 0.0 起嘅等間隔 8 分音符拍點估計，無 BPM 就 null）
+- 逐句動態 DTW 對齊（而家全首用常數偏移，Live 版本用分段偏移）
+- 完整 Jitter／Shimmer 發聲質感模組（HNR 可安裝可選 `praat-parselmouth` 啟用）
+- Grok Bot 線上對話接線（本倉庫提供 system prompt、JSON contract 同本地 CLI/Agent skill）
 
 ## 授權同私隱
 

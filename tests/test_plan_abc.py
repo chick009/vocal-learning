@@ -20,7 +20,6 @@ from vocal_practice.cli import main
 from vocal_practice.dashboard import build_cross_song_dashboard
 from vocal_practice.ingest import ingest_take
 from vocal_practice.onboard import onboard_song
-from vocal_practice.paths import SONGS_DIR
 from vocal_practice.schema_validate import validate_song_file
 from vocal_practice.server import StudioHandler
 

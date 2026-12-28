@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
+from scipy.ndimage import gaussian_filter1d
 
 
 @dataclass(frozen=True)
@@ -26,38 +28,43 @@ def compute_spectral_features(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute per-frame (times_sec, spectral_centroid_hz, spectral_tilt_db).
 
-    ``spectral_tilt_db`` is 20*log10(E_high[2–6kHz] / E_low[150–1000Hz]).
+    ``spectral_tilt_db`` is 10*log10(P_high[2–6kHz] / P_low[150–1000Hz]) on frame power spectra.
     Less negative / higher tilt indicates brighter or more pressed/strained phonation.
     """
     x = np.asarray(samples, dtype=np.float64)
     if x.size < frame_length:
         x = np.concatenate([x, np.zeros(frame_length - x.size, dtype=np.float64)])
-    n_frames = 1 + (x.size - frame_length) // hop_length
-    idx = np.arange(frame_length)[None, :] + np.arange(n_frames)[:, None] * hop_length
-    frames = x[idx] * np.hanning(frame_length)[None, :]
+    frames_view = sliding_window_view(x, frame_length)[::hop_length]
+    n_frames = len(frames_view)
+    win = np.hanning(frame_length)
 
-    mag = np.abs(np.fft.rfft(frames, axis=1))
-    power = mag * mag
     freqs = np.fft.rfftfreq(frame_length, d=1.0 / sample_rate)
-
-    # Centroid within vocal band (80 Hz - 8 kHz)
     vocal_band = (freqs >= 80.0) & (freqs <= min(8000.0, sample_rate * 0.48))
-    v_mag = mag[:, vocal_band]
     v_freqs = freqs[vocal_band]
-    mag_sum = np.sum(v_mag, axis=1)
-    centroid = np.where(mag_sum > 1e-12, np.sum(v_mag * v_freqs[None, :], axis=1) / np.maximum(mag_sum, 1e-12), np.nan)
-
     low_band = (freqs >= 150.0) & (freqs <= 1000.0)
     high_band = (freqs >= 2000.0) & (freqs <= min(6000.0, sample_rate * 0.48))
-    low_e = np.mean(power[:, low_band], axis=1) + 1e-12
-    high_e = np.mean(power[:, high_band], axis=1) + 1e-12
-    tilt_db = 10.0 * np.log10(high_e / low_e)
+
+    centroid = np.full(n_frames, np.nan, dtype=np.float64)
+    tilt_db = np.full(n_frames, np.nan, dtype=np.float64)
+    chunk_size = 512
+    for start in range(0, n_frames, chunk_size):
+        end = min(n_frames, start + chunk_size)
+        chunk = frames_view[start:end] * win[None, :]
+        mag = np.abs(np.fft.rfft(chunk, axis=1))
+        power = mag * mag
+        v_mag = mag[:, vocal_band]
+        mag_sum = np.sum(v_mag, axis=1)
+        centroid[start:end] = np.where(
+            mag_sum > 1e-12,
+            np.sum(v_mag * v_freqs[None, :], axis=1) / np.maximum(mag_sum, 1e-12),
+            np.nan,
+        )
+        low_e = np.mean(power[:, low_band], axis=1) + 1e-12
+        high_e = np.mean(power[:, high_band], axis=1) + 1e-12
+        tilt_db[start:end] = 10.0 * np.log10(high_e / low_e)
 
     times = (np.arange(n_frames) * hop_length + frame_length / 2) / sample_rate
     return times, centroid, tilt_db
-
-
-from scipy.ndimage import gaussian_filter1d
 
 
 @dataclass(frozen=True)

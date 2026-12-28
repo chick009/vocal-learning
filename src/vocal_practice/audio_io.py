@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -10,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from vocal_practice.audio_checks import AudioCheckError, WavAudio, load_wav
+from vocal_practice.audio_checks import AudioCheckError, WavAudio, decode_pcm_bytes, load_wav
 
 SUPPORTED_EXTENSIONS = {".wav", ".m4a", ".mp3", ".aac", ".flac", ".ogg", ".aiff", ".aif", ".caf", ".mp4"}
 DEFAULT_TRANSCODE_SR = 44100
@@ -25,11 +28,70 @@ class TranscodeResult:
     is_temp: bool
 
 
+@dataclass(frozen=True)
+class SourceAudioMeta:
+    sample_rate: int | None
+    channels: int | None
+    duration_sec: float | None
+    codec: str | None
+
+
 def available_decoders() -> dict[str, str | None]:
     return {
         "afconvert": shutil.which("afconvert") or ("/usr/bin/afconvert" if Path("/usr/bin/afconvert").is_file() else None),
         "ffmpeg": shutil.which("ffmpeg"),
     }
+
+
+def probe_audio_metadata(path: Path) -> SourceAudioMeta | None:
+    """Inspect original sample rate / channels of non-WAV files via ffprobe or afinfo before transcoding."""
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=sample_rate,channels,codec_name,duration",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            try:
+                streams = (json.loads(proc.stdout) or {}).get("streams") or []
+                if streams:
+                    s = streams[0]
+                    sr = int(s["sample_rate"]) if s.get("sample_rate") else None
+                    ch = int(s["channels"]) if s.get("channels") is not None else None
+                    dur = float(s["duration"]) if s.get("duration") else None
+                    codec = str(s["codec_name"]) if s.get("codec_name") else None
+                    return SourceAudioMeta(sample_rate=sr, channels=ch, duration_sec=dur, codec=codec)
+            except Exception:
+                pass
+
+    afinfo = shutil.which("afinfo") or ("/usr/bin/afinfo" if Path("/usr/bin/afinfo").is_file() else None)
+    if afinfo:
+        proc = subprocess.run([afinfo, str(path)], capture_output=True, text=True, check=False)
+        if proc.returncode == 0:
+            out = proc.stdout
+            m = re.search(r"Data format:\s*(\d+)\s*ch,\s*(\d+)\s*Hz", out)
+            dur_m = re.search(r"estimated duration:\s*([\d.]+)\s*sec", out)
+            if m:
+                return SourceAudioMeta(
+                    sample_rate=int(m.group(2)),
+                    channels=int(m.group(1)),
+                    duration_sec=float(dur_m.group(1)) if dur_m else None,
+                    codec=None,
+                )
+    return None
 
 
 def _file_fingerprint(path: Path) -> str:
@@ -78,6 +140,7 @@ def transcode_to_wav(
             )
     else:
         fd, tmp = tempfile.mkstemp(prefix="vocal_practice_", suffix=".wav")
+        os.close(fd)
         Path(tmp).unlink(missing_ok=True)
         out_path = Path(tmp)
         is_temp = True
@@ -148,21 +211,42 @@ def load_wav_multichannel(path: Path) -> tuple[np.ndarray, int, int]:
             frames = handle.getnframes()
             raw = handle.readframes(frames)
     except (OSError, wave.Error) as exc:
-        raise AudioCheckError(f"Cannot read WAV {path}: {exc}") from exc
+        # Fallback to scipy.io.wavfile / soundfile for IEEE float WAVs
+        try:
+            import soundfile as sf  # type: ignore[import-not-found]
 
-    if sample_width == 2:
-        data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-    elif sample_width == 4:
-        data = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
-    elif sample_width == 1:
-        data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
-    else:
-        raise AudioCheckError(f"Unsupported sample width {sample_width} in {path}")
+            arr, sr = sf.read(str(path), dtype="float32", always_2d=True)
+            return np.asarray(arr, dtype=np.float32), int(sr), int(arr.shape[1])
+        except Exception:
+            pass
+        try:
+            from scipy.io import wavfile
 
+            sr, arr = wavfile.read(str(path))
+            arr_f = _normalize_scipy_wav(arr)
+            if arr_f.ndim == 1:
+                arr_f = arr_f[:, None]
+            return arr_f, int(sr), int(arr_f.shape[1])
+        except Exception:
+            raise AudioCheckError(f"Cannot read WAV {path}: {exc}") from exc
+
+    data, _fmt = decode_pcm_bytes(raw, sample_width, path)
     if channels < 1:
         raise AudioCheckError(f"WAV {path} has no channels")
     reshaped = data.reshape(-1, channels)
     return reshaped, int(sample_rate), int(channels)
+
+
+def _normalize_scipy_wav(arr: np.ndarray) -> np.ndarray:
+    if np.issubdtype(arr.dtype, np.floating):
+        return arr.astype(np.float32)
+    if arr.dtype == np.uint8:
+        return (arr.astype(np.float32) - 128.0) / 128.0
+    if arr.dtype == np.int16:
+        return arr.astype(np.float32) / 32768.0
+    if arr.dtype == np.int32:
+        return arr.astype(np.float32) / 2147483648.0
+    raise AudioCheckError(f"Unsupported WAV dtype {arr.dtype}")
 
 
 def load_audio(

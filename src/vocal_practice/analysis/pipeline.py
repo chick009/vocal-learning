@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -9,9 +10,8 @@ import numpy as np
 from vocal_practice.analysis.loudness import dynamic_range_db, frame_rms_db
 from vocal_practice.analysis.onset import detect_onsets_sec, mean_timing_offset_ms
 from vocal_practice.analysis.optional_backends import (
-    demucs_mod,
     describe_optional_stack,
-    parselmouth_mod,
+    get_parselmouth,
 )
 from vocal_practice.analysis.pitch import PitchTrack, track_pitch
 from vocal_practice.analysis.reference import ReferenceComparison, compare_against_reference
@@ -119,15 +119,22 @@ def sustain_pitch_drift_cents(track: PitchTrack) -> float | None:
 
 
 def vibrato_rate_hz(track: PitchTrack) -> float | None:
-    run = _longest_voiced_run(track.voiced)
+    # Analyze a single sustained note run on continuous relative cents (avoids +/-100c ET wrap jumps).
+    run = _longest_steady_note_run(track, max_step_cents=150.0)
     if run is None:
         return None
     start, end = run
-    cents = track.cents_error[start:end]
-    voiced = track.voiced[start:end]
-    series = cents[voiced]
-    if series.size < 24 or not np.all(np.isfinite(series)):
+    duration = float(track.times_sec[end - 1] - track.times_sec[start]) if end > start else 0.0
+    if duration < MIN_SUSTAIN_SEC:
         return None
+    f0 = track.f0_hz[start:end]
+    voiced = track.voiced[start:end]
+    valid_f0 = f0[voiced]
+    valid_f0 = valid_f0[np.isfinite(valid_f0) & (valid_f0 > 0)]
+    if valid_f0.size < 24:
+        return None
+    med_hz = float(np.median(valid_f0))
+    series = 1200.0 * np.log2(valid_f0 / med_hz)
     trend_x = np.arange(len(series), dtype=np.float64)
     slope, intercept = np.polyfit(trend_x, series, 1)
     series = series - (slope * trend_x + intercept)
@@ -137,11 +144,21 @@ def vibrato_rate_hz(track: PitchTrack) -> float | None:
     if hop_sec <= 0:
         return None
     spectrum = np.abs(np.fft.rfft(series * np.hanning(len(series))))
+    power = spectrum * spectrum
     freqs = np.fft.rfftfreq(len(series), d=hop_sec)
+    ac_mask = freqs >= 1.5
     band = (freqs >= 4.0) & (freqs <= 8.0)
-    if not np.any(band):
+    if not np.any(band) or not np.any(ac_mask):
         return None
-    peak = freqs[band][int(np.argmax(spectrum[band]))]
+    band_power = power[band]
+    total_ac_power = float(np.sum(power[ac_mask]))
+    if total_ac_power <= 1e-12:
+        return None
+    peak_idx = int(np.argmax(band_power))
+    # Require a genuinely periodic modulation in 4-8 Hz rather than broadband pitch wobble.
+    if float(band_power[peak_idx]) / total_ac_power < 0.25:
+        return None
+    peak = freqs[band][peak_idx]
     return float(peak)
 
 
@@ -149,7 +166,7 @@ def tension_windows(track: PitchTrack) -> list[dict[str, Any]] | None:
     if track.voiced.sum() < 8:
         return None
     flags: list[dict[str, Any]] = []
-    run = _longest_voiced_run(track.voiced)
+    run = _longest_steady_note_run(track)
     if run is None:
         return []
     start, end = run
@@ -157,8 +174,8 @@ def tension_windows(track: PitchTrack) -> list[dict[str, Any]] | None:
     if drift is not None and drift <= -20.0:
         flags.append(
             {
-                "start_sec": float(track.times_sec[start]),
-                "end_sec": float(track.times_sec[end - 1]),
+                "start_sec": round(float(track.times_sec[start]), 2),
+                "end_sec": round(float(track.times_sec[end - 1]), 2),
                 "reason": "pitch_sag",
             }
         )
@@ -166,6 +183,7 @@ def tension_windows(track: PitchTrack) -> list[dict[str, Any]] | None:
 
 
 def maybe_hnr_db(samples: np.ndarray, sample_rate: int) -> tuple[float | None, str | None]:
+    parselmouth_mod = get_parselmouth()
     if parselmouth_mod is None:
         return None, "parselmouth_not_installed"
     try:
@@ -254,19 +272,27 @@ def analyze_wav(
         )
 
     hop_length = 256 if audio.sample_rate <= 24000 else 512 if len(audio.samples) / audio.sample_rate > 25.0 else 256
-    track = track_pitch(audio.samples, audio.sample_rate, prefer_crepe=prefer_crepe)
-    if track.tracker == "yin_numpy" and hop_length != track.hop_length:
-        from vocal_practice.analysis.pitch import yin_f0_hz
-
-        track = yin_f0_hz(audio.samples, audio.sample_rate, hop_length=hop_length)
-    rms_times, rms_db = frame_rms_db(audio.samples, audio.sample_rate, hop_length=track.hop_length or 256)
+    frame_length = 1024 if audio.sample_rate <= 24000 else 2048
+    track = track_pitch(
+        audio.samples,
+        audio.sample_rate,
+        prefer_crepe=prefer_crepe,
+        hop_length=hop_length,
+        frame_length=frame_length,
+    )
+    rms_times, rms_db = frame_rms_db(
+        audio.samples,
+        audio.sample_rate,
+        hop_length=track.hop_length or hop_length,
+        frame_length=frame_length,
+    )
     n = min(len(track.times_sec), len(rms_db))
     times = track.times_sec[:n]
     f0 = track.f0_hz[:n]
     voiced = track.voiced[:n]
     cents = track.cents_error[:n]
     rms = rms_db[:n]
-    onsets = detect_onsets_sec(audio.samples, audio.sample_rate, hop_length=track.hop_length or 256)
+    onsets = detect_onsets_sec(audio.samples, audio.sample_rate, hop_length=track.hop_length or hop_length)
 
     reasons: dict[str, str] = {}
     if stem_reason:
@@ -356,7 +382,7 @@ def analyze_wav(
         rms,
         voiced,
         f0,
-        hop_length=track.hop_length or 256,
+        hop_length=track.hop_length or hop_length,
     )
 
     windows = tension_windows(track)
@@ -374,8 +400,8 @@ def analyze_wav(
         curves_name = f"{wav_path.stem}_curves.json"
         reasons["filename"] = "audio filename is not the Phase 1 convention; curves still written"
 
-    # Downsample very long full-song curves to ~2000 frames max for responsive browser charts
-    step = max(1, n // 2400) if n > 2400 else 1
+    # Downsample very long full-song curves to <=2400 frames for responsive browser charts
+    step = max(1, math.ceil(n / 2400)) if n > 2400 else 1
     idx_slice = slice(0, n, step)
     c_times = times[idx_slice]
     c_f0 = f0[idx_slice]
@@ -389,7 +415,7 @@ def analyze_wav(
         "time_base": "section_relative",
         "audio_file": wav_path.name,
         "sample_rate": audio.sample_rate,
-        "hop_length": int((track.hop_length or 256) * step),
+        "hop_length": int((track.hop_length or hop_length) * step),
         "pitch_tracker": track.tracker,
         "times_sec": [round(float(x), 4) for x in c_times],
         "f0_hz": [None if not c_voiced[i] or not np.isfinite(c_f0[i]) else round(float(c_f0[i]), 2) for i in range(len(c_times))],
@@ -446,6 +472,15 @@ def analyze_wav(
         "voice_quality": vq.as_dict(),
         "reference_summary": ref_comparison.summary_dict() if ref_comparison else None,
         "ref_curves": ref_curves_sidecar,
+        "_runtime": {
+            "samples": audio.samples,
+            "sample_rate": audio.sample_rate,
+            "times_sec": times,
+            "rms_db": rms,
+            "voiced": voiced,
+            "pitch_track": track,
+            "ref_comparison": ref_comparison,
+        },
     }
 
 
@@ -469,6 +504,7 @@ def write_analysis(
     offset_sec: float | None = None,
     transpose_semitones: float | None = None,
     curve_uri_prefix: str = "analytics",
+    include_runtime: bool = False,
 ) -> dict[str, Any]:
     result = analyze_wav(
         wav_path,
@@ -507,7 +543,7 @@ def write_analysis(
         song_path.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         updated_song = _relpath(song_path)
 
-    return {
+    payload: dict[str, Any] = {
         "audio": str(wav_path),
         "curves_path": _relpath(curves_path),
         "ref_curves_path": _relpath(ref_curves_path) if ref_curves_path else None,
@@ -518,6 +554,9 @@ def write_analysis(
         "pitch_tracker": result["metrics"]["pitch_tracker"],
         "optional_stack": result["metrics"]["optional_stack"],
     }
+    if include_runtime:
+        payload["_runtime"] = result.get("_runtime")
+    return payload
 
 
 def _patch_take_metrics(

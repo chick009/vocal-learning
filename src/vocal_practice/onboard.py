@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -14,6 +15,11 @@ from vocal_practice.audio_io import SUPPORTED_EXTENSIONS
 from vocal_practice.filenames import slugify
 from vocal_practice.paths import LOCAL_DIR, LOCAL_SONGS_DIR, LYRICS_DIR
 from vocal_practice.schema_validate import validate_song_document
+
+
+def _fallback_song_id(title: str) -> str:
+    digest = hashlib.sha1(title.strip().encode("utf-8")).hexdigest()[:8]
+    return f"song-{digest}"
 
 
 def infer_sections_from_cues(cues: list[CaptionCue]) -> dict[str, float]:
@@ -126,7 +132,8 @@ def onboard_song(
     out_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Create a validated UI-Ready song.json + sentence-profile.json from a local folder or YouTube URL."""
-    sid = slugify(song_id or title) if re.search(r"[a-zA-Z0-9]", song_id or title) else "new-song"
+    raw_id = song_id or title
+    sid = slugify(raw_id) if re.search(r"[a-zA-Z0-9]", raw_id) else _fallback_song_id(title)
     target_songs_dir = out_dir or LOCAL_SONGS_DIR
     target_lyrics_dir = LOCAL_DIR / "lyrics"
     target_songs_dir.mkdir(parents=True, exist_ok=True)
@@ -153,10 +160,20 @@ def onboard_song(
     last_end = round(cues[-1].mv_end, 2) if cues else None
 
     sections: list[dict[str, Any]] = []
+    verse_cnt = 0
+    chorus_cnt = 0
+    part_cnt = 0
     for idx, (sec_name, start_t) in enumerate(ordered_starts):
         end_t = ordered_starts[idx + 1][1] if idx + 1 < len(ordered_starts) else last_end
-        sec_slug = f"verse{idx + 1}" if "主歌" in sec_name else f"chorus{idx + 1}" if "副歌" in sec_name else f"part{idx + 1}"
-        # Keep unique clean slug
+        if "主歌" in sec_name:
+            verse_cnt += 1
+            sec_slug = f"verse{verse_cnt}"
+        elif "副歌" in sec_name:
+            chorus_cnt += 1
+            sec_slug = f"chorus{chorus_cnt}"
+        else:
+            part_cnt += 1
+            sec_slug = f"part{part_cnt}"
         sec_id = f"sec_{sec_slug}"
         sections.append(
             {
@@ -241,7 +258,7 @@ def onboard_song(
                 "starts_mv": starts_mv,
             },
             "lesson_notes": three_notes,
-            "dance_pin_substring": title[:2] if len(title) >= 2 else title,
+            "dance_pin_substring": "",
             "pitch_policy": {
                 "include_in_markdown": False,
                 "allow_verdict": False,

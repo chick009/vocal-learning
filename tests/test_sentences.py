@@ -13,17 +13,15 @@ from vocal_practice.analysis.sentence_metrics import (
     phrase_end_fade,
 )
 from vocal_practice.analysis.sentences import (
-    Alignment,
     PITCH_VERDICT_FORBIDDEN,
+    Alignment,
     analyze_sentences,
     default_zai_ye_li_profile,
     render_markdown,
-    run_sentence_analysis,
     sentence_windows,
 )
 from vocal_practice.cli import main
 from vocal_practice.paths import LYRICS_DIR, SONGS_DIR
-
 
 OFFSET = 5.596
 PAUSE = (100.0, 118.8)

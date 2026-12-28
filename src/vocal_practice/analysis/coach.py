@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any
 
-
 DRILL_BY_TAG: dict[str, str] = {
     "breath_support": "2 分鐘彈唇（Lip Trill）練長音 sustain，保持腹部微外擴支撐到句尾",
     "breath_short": "提前半拍安靜吸氣，句頭微收音量留氣給最後兩個字",
@@ -248,24 +247,34 @@ def build_pre_practice_brief(
     coach_result: dict[str, Any],
     sentence_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build an honest, actionable pre_practice_brief combining Johnny's original cues + computed evidence."""
-    focus: list[str] = []
+    """Build an honest, actionable pre_practice_brief combining user cues + latest computed evidence."""
+    # Preserve user-authored cues (exclude previously auto-generated loop/drill cues so fresh feedback always appears)
+    known_drills = set(DRILL_BY_TAG.values())
+    user_cues: list[str] = []
     for item in existing_focus:
-        if item and item not in focus:
-            focus.append(item)
+        if not item or item in user_cues:
+            continue
+        if item.startswith("重點 A-B Loop：") or item in known_drills:
+            continue
+        user_cues.append(item)
 
+    fresh_cues: list[str] = []
     top_sents = coach_result.get("top_drill_sentences") or []
     if top_sents:
         sent_desc = "、".join(f"第{s['i']}句「{s['lyric']}」" for s in top_sents[:2])
-        cue = f"重點 A-B Loop：{sent_desc}（{' / '.join(top_sents[0]['reasons'][:2])}）"
-        if cue not in focus:
-            focus.append(cue)
+        fresh_cues.append(f"重點 A-B Loop：{sent_desc}（{' / '.join(top_sents[0]['reasons'][:2])}）")
 
     for drill in (coach_result.get("recommended_drills") or [])[:2]:
-        if len(focus) >= 5:
-            break
-        if drill not in focus:
-            focus.append(drill)
+        if drill not in fresh_cues:
+            fresh_cues.append(drill)
+
+    # Reserve room for fresh computed cues while keeping core user cues intact
+    max_total = 5
+    max_user = max(0, max_total - len(fresh_cues))
+    focus: list[str] = []
+    for item in user_cues[:max_user] + fresh_cues:
+        if item not in focus:
+            focus.append(item)
 
     metrics = take.get("acoustic_metrics") or {}
     recap_parts: list[str] = [f"{take.get('date')} ({take.get('id')}) 已入庫"]
@@ -290,6 +299,6 @@ def build_pre_practice_brief(
         recap_parts.append(f"教練提示：{insights[0]['title_zh']}")
 
     return {
-        "focus": focus[:5],
+        "focus": focus[:max_total],
         "last_recap": "；".join(recap_parts) + "。",
     }

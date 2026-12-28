@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +23,7 @@ from vocal_practice.filenames import FilenameError, build_filename, validate_fil
 from vocal_practice.fixtures import write_fixture_wav
 from vocal_practice.ingest import ingest_take
 from vocal_practice.onboard import onboard_song
-from vocal_practice.paths import DATA_DIR, LOCAL_SONGS_DIR, REPO_ROOT, SONGS_DIR, UI_DIR
+from vocal_practice.paths import LOCAL_SONGS_DIR, SONGS_DIR
 from vocal_practice.schema_validate import (
     assert_schema_matches_taxonomy,
     validate_song_file,
@@ -152,19 +151,25 @@ def _load_profile(args: argparse.Namespace):
     return default_zai_ye_li_profile()
 
 
+def _parse_pause_arg(pause_arg: str | None) -> tuple[float, float] | None:
+    if not pause_arg:
+        return None
+    parts = [float(x) for x in pause_arg.split(",")]
+    if len(parts) != 2:
+        raise ValueError("--pause-his must be start,end on the singer timeline")
+    return (parts[0], parts[1])
+
+
 def _alignment_from_args(args: argparse.Namespace, profile) -> Alignment:
     take_id = getattr(args, "take", None)
     offset = getattr(args, "offset", None)
     pause_arg = getattr(args, "pause_his", None)
     if take_id:
         alignment = profile.alignment_for_take(take_id)
-        if offset is not None:
-            pause = alignment.pause_his_sec
-            if pause_arg:
-                parts = [float(x) for x in pause_arg.split(",")]
-                pause = (parts[0], parts[1])
+        if offset is not None or pause_arg:
+            pause = _parse_pause_arg(pause_arg) if pause_arg else alignment.pause_his_sec
             alignment = Alignment(
-                his_vs_mv_sec=float(offset),
+                his_vs_mv_sec=float(offset) if offset is not None else alignment.his_vs_mv_sec,
                 pause_his_sec=pause,
                 pause_note=alignment.pause_note,
             )
@@ -176,13 +181,7 @@ def _alignment_from_args(args: argparse.Namespace, profile) -> Alignment:
             "with the song profile, or pass --offset explicitly. "
             "Do not bury a take lag in code."
         )
-    pause = None
-    if pause_arg:
-        parts = [float(x) for x in pause_arg.split(",")]
-        if len(parts) != 2:
-            raise ValueError("--pause-his must be start,end on the singer timeline")
-        pause = (parts[0], parts[1])
-    return Alignment(his_vs_mv_sec=float(offset), pause_his_sec=pause)
+    return Alignment(his_vs_mv_sec=float(offset), pause_his_sec=_parse_pause_arg(pause_arg))
 
 
 def cmd_sentences_windows(args: argparse.Namespace) -> int:
@@ -367,7 +366,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vocalctl",
-        description="Phase 1 vocal-practice CLI: filenames, song contract, audio checks, analysis skeleton.",
+        description="Vocal Practice CLI: filename/schema checks, acoustic analysis, ingest, compare, onboard, dashboard, and Studio UI.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -531,7 +530,7 @@ def build_parser() -> argparse.ArgumentParser:
     sent_analyze.add_argument("--format", choices=("json", "md"), default="json")
     sent_analyze.set_defaults(func=cmd_sentences_analyze)
 
-    ui = sub.add_parser("ui", help="Serve the Phase 3 skeleton UI")
+    ui = sub.add_parser("ui", help="Serve the local Vocal Practice Studio UI")
     ui.add_argument("--port", type=int, default=8765)
     ui.set_defaults(func=cmd_ui)
 

@@ -40,6 +40,9 @@ class ReferenceComparison:
     aligned_ref_f0_transposed_hz: np.ndarray
     aligned_ref_rms_db: np.ndarray
     cents_vs_ref: np.ndarray
+    ref_times_sec: np.ndarray | None = None
+    ref_rms_db: np.ndarray | None = None
+    ref_voiced: np.ndarray | None = None
 
     def summary_dict(self) -> dict[str, Any]:
         return {
@@ -172,7 +175,6 @@ def compare_against_reference(
             ref_audio.sample_rate,
         )
     else:
-        # Compute fine residual around the supplied offset to report alignment_offset_ms honestly
         offset_est = OffsetEstimate(
             his_vs_ref_sec=round(float(offset_sec), 3),
             confidence=1.0,
@@ -180,9 +182,22 @@ def compare_against_reference(
             method="explicit_offset",
         )
 
-    ref_track = track_pitch(ref_audio.samples, ref_audio.sample_rate, prefer_crepe=prefer_crepe)
+    ref_frame_len = 1024 if ref_audio.sample_rate <= 24000 else 2048
+    ref_track = track_pitch(
+        ref_audio.samples,
+        ref_audio.sample_rate,
+        prefer_crepe=prefer_crepe,
+        hop_length=256,
+        frame_length=ref_frame_len,
+    )
     ref_hop = ref_track.hop_length or 256
-    ref_rms_t, ref_rms_db = frame_rms_db(ref_audio.samples, ref_audio.sample_rate, hop_length=ref_hop)
+    ref_rms_t, ref_rms_db = frame_rms_db(
+        ref_audio.samples,
+        ref_audio.sample_rate,
+        hop_length=ref_hop,
+        frame_length=ref_frame_len,
+    )
+    n_ref = min(len(ref_rms_t), len(ref_track.voiced))
 
     n_his = min(len(his_track.times_sec), len(his_rms_db))
     his_times = his_track.times_sec[:n_his]
@@ -259,4 +274,7 @@ def compare_against_reference(
         aligned_ref_f0_transposed_hz=aligned_ref_f0_trans,
         aligned_ref_rms_db=aligned_ref_rms,
         cents_vs_ref=cents_vs_ref,
+        ref_times_sec=ref_rms_t[:n_ref],
+        ref_rms_db=ref_rms_db[:n_ref],
+        ref_voiced=np.asarray(ref_track.voiced[:n_ref], dtype=bool),
     )

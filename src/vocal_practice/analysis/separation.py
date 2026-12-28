@@ -3,13 +3,14 @@ from __future__ import annotations
 import hashlib
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 from scipy.signal import butter, sosfiltfilt
 
-from vocal_practice.analysis.optional_backends import demucs_mod
+from vocal_practice.analysis.optional_backends import get_demucs
 from vocal_practice.audio_checks import WavAudio, load_wav, write_wav_mono
 from vocal_practice.audio_io import load_audio, load_audio_stereo
 from vocal_practice.paths import STEMS_DIR
@@ -30,11 +31,14 @@ def _stem_cache_key(path: Path) -> str:
 
 
 def _vocal_bandpass(samples: np.ndarray, sample_rate: int, low_hz: float = 85.0, high_hz: float = 4200.0) -> np.ndarray:
+    arr = np.asarray(samples, dtype=np.float64)
+    if arr.size < 32 or sample_rate <= 0:
+        return arr.astype(np.float32)
     nyq = sample_rate * 0.5
     hi = min(high_hz, nyq * 0.92)
     lo = min(low_hz, hi * 0.5)
     sos = butter(4, [lo / nyq, hi / nyq], btype="bandpass", output="sos")
-    filtered = sosfiltfilt(sos, samples.astype(np.float64))
+    filtered = sosfiltfilt(sos, arr)
     peak = float(np.max(np.abs(filtered))) if filtered.size else 0.0
     if peak > 0.98:
         filtered = filtered * (0.95 / peak)
@@ -96,9 +100,11 @@ def separate_vocals(
     src = Path(audio_path).resolve()
     out_root = stems_dir or STEMS_DIR
     cache_key = _stem_cache_key(src)
+    fallback_reason = "demucs_disabled_used_center_bandpass_fallback"
 
     if enable_demucs:
         demucs_bin = shutil.which("demucs")
+        demucs_mod = get_demucs()
         if demucs_mod is not None or demucs_bin is not None:
             cached_vocal = out_root / f"{src.stem}_{cache_key}_demucs_vocals.wav"
             if cached_vocal.is_file():
@@ -113,7 +119,7 @@ def separate_vocals(
             cmd = (
                 [demucs_bin, "--two-stems=vocals", "-o", str(tmp_out), str(src)]
                 if demucs_bin
-                else ["python3", "-m", "demucs", "--two-stems=vocals", "-o", str(tmp_out), str(src)]
+                else [sys.executable, "-m", "demucs", "--two-stems=vocals", "-o", str(tmp_out), str(src)]
             )
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             vocals_candidates = list(tmp_out.rglob("vocals.wav")) if proc.returncode == 0 else []
@@ -127,20 +133,24 @@ def separate_vocals(
                     reason=None,
                 )
             shutil.rmtree(tmp_out, ignore_errors=True)
+            fail_msg = f"demucs_failed:{(proc.stderr or proc.stdout).strip()[:160]}"
+            fallback_reason = f"{fail_msg};used_center_bandpass_fallback"
             if not allow_fallback:
                 return SeparationResult(
                     wav_path=None,
                     audio=load_audio(src, sample_rate=sample_rate, cache_dir=cache_dir),
                     method="skipped",
-                    reason=f"demucs_failed:{(proc.stderr or proc.stdout).strip()[:160]}",
+                    reason=fail_msg,
                 )
-        elif not allow_fallback:
-            return SeparationResult(
-                wav_path=None,
-                audio=load_audio(src, sample_rate=sample_rate, cache_dir=cache_dir),
-                method="skipped",
-                reason="demucs_not_installed",
-            )
+        else:
+            fallback_reason = "demucs_not_installed_used_center_bandpass_fallback"
+            if not allow_fallback:
+                return SeparationResult(
+                    wav_path=None,
+                    audio=load_audio(src, sample_rate=sample_rate, cache_dir=cache_dir),
+                    method="skipped",
+                    reason="demucs_not_installed",
+                )
 
     if allow_fallback:
         cached_fb = out_root / f"{src.stem}_{cache_key}_center_vocals.wav"
@@ -149,7 +159,7 @@ def separate_vocals(
                 wav_path=cached_fb,
                 audio=load_wav(cached_fb),
                 method="center_bandpass_fallback",
-                reason="demucs_not_installed_used_center_bandpass_fallback",
+                reason=fallback_reason,
             )
         audio = center_bandpass_vocals(src, sample_rate=sample_rate, cache_dir=cache_dir)
         out_root.mkdir(parents=True, exist_ok=True)
@@ -158,7 +168,7 @@ def separate_vocals(
             wav_path=cached_fb,
             audio=audio,
             method="center_bandpass_fallback",
-            reason="demucs_not_installed_used_center_bandpass_fallback",
+            reason=fallback_reason,
         )
 
     return SeparationResult(

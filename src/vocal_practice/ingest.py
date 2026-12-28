@@ -48,7 +48,7 @@ def _next_take_id(section: dict[str, Any]) -> str:
     return f"t{nxt:02d}"
 
 
-def _update_section_stats(section: dict[str, Any]) -> None:
+def update_section_stats(section: dict[str, Any]) -> None:
     takes = section.get("takes", [])
     rpes = [t["effort_rpe"] for t in takes if isinstance(t.get("effort_rpe"), int)]
     if rpes:
@@ -63,6 +63,9 @@ def _update_section_stats(section: dict[str, Any]) -> None:
             section["status"] = "green"
         elif any(recent) or len(takes) >= 1:
             section["status"] = "yellow"
+
+
+_update_section_stats = update_section_stats
 
 
 def ingest_take(
@@ -125,9 +128,10 @@ def ingest_take(
         raise ValueError(f"Audio failed hygiene check: {'; '.join(hygiene.errors)}")
 
     # Preserve original untouched; create canonical WAV working copy for reproducible analysis
-    working_wav = rec_dir / canonical.filename
+    working_wav = (rec_dir / canonical.filename).resolve()
     if orig_ext == "wav":
-        shutil.copy2(src_audio, working_wav)
+        if src_audio != working_wav:
+            shutil.copy2(src_audio, working_wav)
         original_ref: str | None = str(src_audio)
     else:
         transcode_to_wav(src_audio, dest_path=working_wav, sample_rate=44100, channels=1)
@@ -166,9 +170,10 @@ def ingest_take(
         offset_sec=offset_sec,
         transpose_semitones=transpose_semitones,
         curve_uri_prefix=curve_uri_prefix,
+        include_runtime=True,
     )
 
-    # Optional sentence-level analysis
+    # Optional sentence-level analysis (reusing precomputed pitch/RMS/reference where available)
     sentence_report = None
     sentence_report_path = None
     if profile_path is not None and Path(profile_path).is_file():
@@ -194,6 +199,7 @@ def ingest_take(
                 auto_pause=auto_pause,
                 enable_demucs=enable_demucs,
                 transpose_semitones=transpose_semitones,
+                precomputed_runtime=analysis_out.get("_runtime"),
             )
             sent_name = canonical.curves_filename().replace("_curves.json", "_sentences.json")
             sentence_report_path = ana_dir / sent_name
@@ -250,15 +256,18 @@ def ingest_take(
     if mark_milestone in ("baseline", "breakthrough", "current_best"):
         section.setdefault("milestone_takes", {})[mark_milestone] = canonical.filename
 
-    _update_section_stats(section)
+    update_section_stats(section)
 
     # Update materials slot honestly
     if "materials" in document:
         document["materials"]["takes"]["present"] = True
         document["materials"]["takes"]["uri"] = str(rec_dir.relative_to(REPO_ROOT)) if rec_dir.is_relative_to(REPO_ROOT) else str(rec_dir)
         if ref_audio_path is not None:
+            ref_resolved = Path(ref_audio_path).resolve()
             document["materials"]["mv"]["present"] = True
-            document["materials"]["mv"]["uri"] = str(ref_audio_path)
+            document["materials"]["mv"]["uri"] = (
+                str(ref_resolved.relative_to(REPO_ROOT)) if ref_resolved.is_relative_to(REPO_ROOT) else str(ref_resolved)
+            )
 
     # Update pre-practice brief
     document["sample_data"] = False
